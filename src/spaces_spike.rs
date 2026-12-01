@@ -1,7 +1,7 @@
 //! `featherreader --spaces-spike <did>`: one-off probes of atproto **spaces**
 //! (permissioned data, public beta 2026-12-01) against a live PDS.
 //!
-//! **Spike code. Not for `main`.** It exists to answer, on staging, the
+//! **Spike code. Not for `main`.** It exists to answer, against a live PDS, the
 //! questions the spaces documentation leaves open before FeatherReader's
 //! private-feed design is frozen:
 //!
@@ -42,16 +42,23 @@
 //! and this process share the session row; a refresh in both at once is caught
 //! by the store's compare-and-swap, but the loser's call fails.
 //!
+//! # Running it
+//!
+//! In Docker on a laptop, with the kit in `spike/` (see `spike/README.md`):
+//! it builds the image, runs the app as atproto's loopback dev client (no
+//! published metadata, no tunnel), and drives the rounds below. By hand:
+//!
 //! ```text
-//! docker exec featherreader-staging /app/featherreader --spaces-spike did:plc:… [--cleanup]
+//! docker exec fr-spike /app/featherreader --spaces-spike did:plc:… [--cleanup]
 //! ```
 //!
 //! # The rounds
 //!
-//! Each round: set `FEATHERREADER_OAUTH_SCOPE` on staging, restart, sign in
-//! with the test account, run the command, keep `<out>`. Every round keeps
-//! `transition:generic` so the app itself still works while signed in. The
-//! value contains `&`, so quote it wherever it is set.
+//! Each round: start the app with that round's `FEATHERREADER_OAUTH_SCOPE`
+//! (`spike/rounds/*.env`), sign in with the test account, run the command,
+//! sign out. Every round keeps `transition:generic` so the app itself still
+//! works while signed in. The dev client's `client_id` carries the scope, so
+//! the PDS sees each round as a different client and no grant carries over.
 //!
 //! | Round | Scope | Consent | Command |
 //! |---|---|---|---|
@@ -59,11 +66,10 @@
 //! | B | A + [`ROUND_B_SPACE_SCOPE`] | as asked | `--spaces-spike <did>` |
 //! | C | A + `space:community.lexicon.rss.library` | as asked | `--spaces-spike <did>` |
 //! | D | as B | spaces box unticked | `--spaces-spike <did>` |
-//! | B again | as B | as asked | `--spaces-spike <did> --cleanup` |
+//! | cleanup | as B | as asked | `--spaces-spike <did> --cleanup` |
 //!
 //! B runs before C because C's bare scope has no `manage=create`: C tests the
-//! defaults against the space B left. The last run deletes it. Then set the
-//! scope back to `atproto transition:generic` and redeploy the released tag.
+//! defaults against the space B left. The cleanup round deletes it.
 
 /// Round B's space scope: everything explicit, so no answer depends on the
 /// PDS resolving the unpublished space type's declared collections.
@@ -1438,5 +1444,27 @@ mod scope_tests {
             );
         }
         assert!(!ROUND_B_SPACE_SCOPE.contains(UNDECLARED));
+    }
+
+    /// `spike/rounds/*.env` are what the laptop kit passes to Docker. They must
+    /// say what the module documents: one line, no quotes (Docker's env-file
+    /// takes the value literally, so quotes would become part of the scope).
+    #[test]
+    fn the_round_files_match_the_documented_scopes() {
+        let base = "atproto transition:generic";
+        let rounds = [
+            (include_str!("../spike/rounds/a.env"), base.to_string()),
+            (
+                include_str!("../spike/rounds/b.env"),
+                format!("{base} {ROUND_B_SPACE_SCOPE}"),
+            ),
+            (
+                include_str!("../spike/rounds/c.env"),
+                format!("{base} space:{DEFAULT_SPACE_TYPE}"),
+            ),
+        ];
+        for (file, scope) in rounds {
+            assert_eq!(file, format!("FEATHERREADER_OAUTH_SCOPE={scope}\n"));
+        }
     }
 }

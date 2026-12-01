@@ -1,0 +1,3 @@
+# Per-run state: base.env holds the cookie secret and the session encryption
+# key, and data/ holds the SQLite session store and the captures.
+/work/
