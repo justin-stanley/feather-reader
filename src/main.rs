@@ -100,6 +100,26 @@ async fn run() -> Result<()> {
         return outcome;
     }
 
+    // Spike mode: probe atproto spaces with one stored session and exit, without
+    // binding a port or starting a scheduler. See `spaces_spike`.
+    if let Some(opts) = feather_reader::spaces_spike::parse_args(std::env::args()) {
+        let code = match opts {
+            Ok(opts) => match AppState::new(config, db.clone()) {
+                Ok(state) => feather_reader::spaces_spike::run(&state, &opts).await,
+                Err(err) => {
+                    eprintln!("spaces-spike: could not build the app state: {err:#}");
+                    2
+                }
+            },
+            Err(err) => {
+                eprintln!("spaces-spike: {err:#}");
+                2
+            }
+        };
+        db.close().await;
+        std::process::exit(code);
+    }
+
     // Startup safety: surface the effective DB-size watermark and warn the
     // operator if it can't actually protect the volume (watermark >= free space
     // means the disk fills before the poller ever pauses). Best-effort; never

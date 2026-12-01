@@ -158,7 +158,10 @@ impl Repo<'_> {
     /// Returned owned rather than assembled here because `Repo` borrows both,
     /// and a borrow cannot outlive the call that created what it points at. The
     /// dispatch macro builds the handle in the caller's scope instead.
-    async fn rust_parts(
+    ///
+    /// `pub(crate)` for [`crate::spaces_spike`], which needs a refreshed
+    /// session to send calls this module has no method for.
+    pub(crate) async fn rust_parts(
         &self,
         did: &str,
     ) -> Result<(oauth::store::OAuthSession, oauth::keys::SigningKey)> {

@@ -48,6 +48,7 @@ pub mod repo;
 pub mod runtime_health;
 pub mod safe_link;
 pub mod sanitized_html;
+pub mod spaces_spike;
 pub mod standard_site;
 pub mod store;
 pub mod time;
