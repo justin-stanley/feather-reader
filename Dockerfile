@@ -69,7 +69,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # ---------------------------------------------------------------------------
 # Stage 2 — Caddy binary source (static CGO_ENABLED=0 Go binary; libc-agnostic).
 # ---------------------------------------------------------------------------
-FROM caddy:2.11.7-alpine@sha256:eb4d35b7452d1ab6171fbdbe8d9275b2301dad6dad92115d91e19fb9b24d510f AS caddy-src
+FROM caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0 AS caddy-src
 
 # ---------------------------------------------------------------------------
 # Stage 3 — Runtime: debian:bookworm-slim (glibc, matching the builder).
