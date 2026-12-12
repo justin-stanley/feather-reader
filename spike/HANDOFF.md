@@ -11,8 +11,10 @@ the results and report them. **You are not changing code.**
 ## Where things are
 
 - Repo: `github.com/justin-stanley/feather-reader`
-- Branch: `claude/spaces-integration-plan-gg4lrp`, head
-  `45b34d7fe4cc4e72560ab095102192f200be2e56`. Check out exactly that commit.
+- Branch: `claude/spaces-integration-plan-gg4lrp`. Check out its head. The
+  spike code is as of `45b34d7`; later commits on the branch, this handoff
+  included, change only documentation. If `git diff 45b34d7 -- src spike/run.sh
+  spike/rounds Dockerfile` prints anything, stop and ask the human.
 - Read first, in this order:
   1. `spike/README.md`, the runbook.
   2. `spike/run.sh`, the commands you will run or replicate.
@@ -134,7 +136,7 @@ to make it pass.** Report the error; the planning session decides the fix.
 
 Reply to the human with:
 
-1. The image's commit (`45b34d7`), the PDS (`session.aud` in `results.md`)
+1. The commit you built from (`git rev-parse --short HEAD`), the PDS (`session.aud` in `results.md`)
    and the date.
 2. For each round: the requested and granted scopes, and the full
    `results.md` table.
