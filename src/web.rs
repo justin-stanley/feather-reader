@@ -3734,7 +3734,7 @@ async fn add_subscription(
     if let feed::FeedPrivacy::Private(reason) =
         feed::classify_feed_privacy(publication_url.as_deref().unwrap_or(&input))
     {
-        info!(url = %input, %reason, %did, "refused private/paid feed at add (not fetched or stored)");
+        info!(url = %feed::LoggedUrl(&input), %reason, %did, "refused private/paid feed at add (not fetched or stored)");
         return Ok(
             Redirect::to(&format!("/?flash={}", qenc(PRIVATE_FEED_REFUSAL))).into_response(),
         );
@@ -3769,7 +3769,7 @@ async fn add_subscription(
     let vetted_url = match store::FeedUrl::vetted(&feed_url, state.config.standard_site) {
         Ok(url) => url,
         Err(store::FeedUrlRefusal::Private(reason)) => {
-            info!(url = %feed_url, %reason, %did, "refused private/paid feed after resolution (not stored)");
+            info!(url = %feed::LoggedUrl(&feed_url), %reason, %did, "refused private/paid feed after resolution (not stored)");
             return Ok(
                 Redirect::to(&format!("/?flash={}", qenc(PRIVATE_FEED_REFUSAL))).into_response(),
             );
@@ -4261,7 +4261,7 @@ async fn rename_subscription_once(
     // row below.
     let storable = feed::is_storable_feed_url(&feed_url, state.config.standard_site);
     if url_changed && !storable {
-        info!(url = %feed_url, %did, %rkey, "refused a repoint to a non-storable feed URL");
+        info!(url = %feed::LoggedUrl(&feed_url), %did, %rkey, "refused a repoint to a non-storable feed URL");
         return Ok(Done(
             Redirect::to(&format!("/?flash={}", qenc(UNSUPPORTED_FEED_URL_REFUSAL)))
                 .into_response(),
@@ -4275,7 +4275,7 @@ async fn rename_subscription_once(
     // exact leak the add and OPML paths already prevent.
     if url_changed {
         if let feed::FeedPrivacy::Private(reason) = feed::classify_feed_privacy(&feed_url) {
-            info!(url = %feed_url, %reason, %did, %rkey, "refused private/paid feed at rename (not stored or written)");
+            info!(url = %feed::LoggedUrl(&feed_url), %reason, %did, %rkey, "refused private/paid feed at rename (not stored or written)");
             return Ok(Done(
                 Redirect::to(&format!("/?flash={}", qenc(PRIVATE_FEED_REFUSAL))).into_response(),
             ));
@@ -6215,7 +6215,7 @@ async fn import_opml(
                 continue;
             }
             Err(store::FeedUrlRefusal::Private(reason)) => {
-                info!(feed = %f.feed_url, %reason, %did, "skipped private/paid feed on OPML import (not stored)");
+                info!(feed = %feed::LoggedUrl(&f.feed_url), %reason, %did, "skipped private/paid feed on OPML import (not stored)");
                 // Report by title where we have one, else the (public-safe) host.
                 let label = f
                     .title
@@ -12745,6 +12745,212 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    // -- private URLs stay out of the logs -------------------------------------
+
+    /// The repo's fixture token, as the other private-feed tests use it.
+    const LOG_TOKEN: &str = "Zm9vYmFyc2VjcmV0dG9rZW4";
+
+    /// A `tracing` writer into a shared buffer.
+    #[derive(Clone, Default)]
+    struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+        type Writer = LogBuf;
+        fn make_writer(&'a self) -> LogBuf {
+            self.clone()
+        }
+    }
+
+    /// Run `fut` with every log line it emits, at every level, captured.
+    ///
+    /// Scoped to the future, not installed globally, so parallel tests don't
+    /// see each other's lines. Only the future's own task is covered; that is
+    /// where every refusal logs.
+    async fn logs_of<F: std::future::Future>(fut: F) -> (F::Output, String) {
+        use tracing::instrument::WithSubscriber as _;
+        let buf = LogBuf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(buf.clone())
+            .finish();
+        let out = fut.with_subscriber(subscriber).await;
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        (out, text)
+    }
+
+    /// The refusal was logged, and its log line holds no token.
+    ///
+    /// The first assertion keeps the second honest: a capture that caught
+    /// nothing would pass "no token" trivially.
+    fn assert_refusal_logged_without_token(logs: &str, refusal: &str) {
+        assert!(
+            logs.contains(refusal),
+            "the refusal `{refusal}` was not logged: {logs}"
+        );
+        assert!(
+            !logs.contains(LOG_TOKEN),
+            "a refused private URL's token reached the log: {logs}"
+        );
+        assert!(
+            logs.contains(crate::feed::PRIVATE_URL_MARKER),
+            "the refused URL was not logged as the marker: {logs}"
+        );
+    }
+
+    /// Serve `body` as `text/html` on loopback, for autodiscovery.
+    async fn serve_html(body: String) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(body.as_bytes()).await;
+                });
+            }
+        });
+        port
+    }
+
+    async fn post_form(state: &AppState, did: &str, uri: &str, form: String) -> Response {
+        let cookie = session_cookie(state, did, None);
+        router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(header::COOKIE, cookie)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(form))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// **Refusing a private feed at add doesn't log its token.**
+    #[tokio::test]
+    async fn a_private_feed_refused_at_add_is_not_logged() {
+        let did = "did:plc:logadd";
+        let state = test_state_with_caps(did, 0, 0).await;
+        let form = format!("url=https%3A%2F%2Fpaid.example%2Ffeed.xml%3Ftoken%3D{LOG_TOKEN}");
+        let (resp, logs) = logs_of(post_form(&state, did, "/subscriptions", form)).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_refusal_logged_without_token(&logs, "refused private/paid feed at add");
+    }
+
+    /// **A page whose autodiscovery link is a private feed: the resolved URL
+    /// isn't logged.** This is the likeliest real token: the reader pasted a
+    /// public page, and the URL that came back from it carries the secret.
+    #[tokio::test]
+    async fn a_private_feed_refused_after_resolution_is_not_logged() {
+        let did = "did:plc:logresolve";
+        let state = test_state_with_caps(did, 0, 0).await;
+        let port = serve_html(format!(
+            "<html><head><link rel=\"alternate\" type=\"application/rss+xml\" \
+             href=\"https://paid.example/feed.xml?token={LOG_TOKEN}\"></head></html>"
+        ))
+        .await;
+        crate::net::test_host_override(
+            "log-resolve.test",
+            std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        );
+        let form = format!("url=http%3A%2F%2Flog-resolve.test%3A{port}%2F");
+        let (resp, logs) = logs_of(post_form(&state, did, "/subscriptions", form)).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_refusal_logged_without_token(&logs, "refused private/paid feed after resolution");
+    }
+
+    /// **Refusing a repoint to a private feed doesn't log its token.**
+    #[tokio::test]
+    async fn a_private_feed_refused_at_rename_is_not_logged() {
+        let did = "did:plc:logrename";
+        let (pds, _puts) = spawn_rename_pds(seeded_subscription()).await;
+        let state = test_state_on_pds(&[did], &pds).await;
+        let form =
+            format!("url=https%3A%2F%2Fpaid.example%2Ffeed.xml%3Ftoken%3D{LOG_TOKEN}&title=Moved");
+        let (resp, logs) = logs_of(post_form(
+            &state,
+            did,
+            "/subscriptions/rk-keep/rename",
+            form,
+        ))
+        .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_refusal_logged_without_token(&logs, "refused private/paid feed at rename");
+    }
+
+    /// **A repoint to a URL this instance can't store is refused before the
+    /// privacy check, and its log line mustn't carry a secret either.** The
+    /// storability refusal comes first, so a credential in a non-http URL was
+    /// logged by it rather than by the privacy refusal.
+    #[tokio::test]
+    async fn a_non_storable_repoint_with_a_secret_is_not_logged() {
+        let did = "did:plc:lognonstorable";
+        let (pds, _puts) = spawn_rename_pds(seeded_subscription()).await;
+        let state = test_state_on_pds(&[did], &pds).await;
+        let form =
+            format!("url=ftp%3A%2F%2Fpaid.example%2Ffeed.xml%3Ftoken%3D{LOG_TOKEN}&title=Moved");
+        let (resp, logs) = logs_of(post_form(
+            &state,
+            did,
+            "/subscriptions/rk-keep/rename",
+            form,
+        ))
+        .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_refusal_logged_without_token(&logs, "refused a repoint to a non-storable feed URL");
+    }
+
+    /// **Skipping a private feed on OPML import doesn't log its token.**
+    #[tokio::test]
+    async fn a_private_feed_skipped_on_opml_import_is_not_logged() {
+        let did = "did:plc:logopml";
+        let (pds, _bodies) = spawn_logging_pds().await;
+        let state = test_state_on_pds(&[did], &pds).await;
+        let opml = format!(
+            "<?xml version=\"1.0\"?>\n<opml version=\"2.0\"><head><title>t</title></head><body>\n\
+             <outline type=\"rss\" text=\"Paid\" \
+             xmlUrl=\"https://www.patreon.com/rss/author?auth={LOG_TOKEN}\"/>\n\
+             </body></opml>"
+        );
+        let (ct, body) = opml_multipart(opml.as_bytes());
+        let cookie = session_cookie(&state, did, None);
+        let (resp, logs) = logs_of(
+            router(state.clone()).oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/opml")
+                    .header(header::COOKIE, cookie)
+                    .header("content-type", ct)
+                    .body(Body::from(body))
+                    .unwrap(),
+            ),
+        )
+        .await;
+        assert_eq!(resp.unwrap().status(), StatusCode::SEE_OTHER);
+        assert_refusal_logged_without_token(&logs, "skipped private/paid feed on OPML import");
     }
 
     /// **A retitle of a never-cached at:// subscription is not "at feed

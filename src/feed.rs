@@ -329,6 +329,29 @@ fn is_storable_at_authority(authority: &str) -> bool {
     crate::oauth::identity::is_atproto_did(authority)
 }
 
+/// What [`LoggedUrl`] prints in place of a URL that carries a secret.
+pub const PRIVATE_URL_MARKER: &str = "<private feed url>";
+
+/// A feed URL as a log field: the URL itself, unless [`classify_feed_privacy`]
+/// says it carries a secret, in which case [`PRIVATE_URL_MARKER`].
+///
+/// **The refusals logged the very URL they refused.** Turning a private feed
+/// away kept its token out of the cache and the PDS, then wrote it into the log
+/// line saying so. Logs go further than either: to the host's collector, to
+/// whoever reads an incident. The `reason` beside it already says why the URL
+/// was refused, and names only the rule, never the secret.
+pub struct LoggedUrl<'a>(pub &'a str);
+
+impl std::fmt::Display for LoggedUrl<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if classify_feed_privacy(self.0).is_private() {
+            f.write_str(PRIVATE_URL_MARKER)
+        } else {
+            f.write_str(self.0)
+        }
+    }
+}
+
 /// Classify whether a feed URL carries a secret credential in the URL itself.
 ///
 /// Returns [`FeedPrivacy::Private`] (with a reason) when the URL looks like it
@@ -2706,6 +2729,21 @@ fn attr(tag: &str, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **A private URL is logged as the marker; a public one as itself.** The
+    /// public half matters as much: a log that hid every URL would make every
+    /// feed failure undiagnosable.
+    #[test]
+    fn logged_url_hides_only_private_urls() {
+        let private = "https://paid.example/feed.xml?token=Zm9vYmFyc2VjcmV0dG9rZW4";
+        assert_eq!(LoggedUrl(private).to_string(), PRIVATE_URL_MARKER);
+        assert_eq!(
+            LoggedUrl("https://user:pass@example.com/feed").to_string(),
+            PRIVATE_URL_MARKER
+        );
+        let public = "https://example.com/feed.xml";
+        assert_eq!(LoggedUrl(public).to_string(), public);
+    }
 
     const RSS_SAMPLE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0">
