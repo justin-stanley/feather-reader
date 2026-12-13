@@ -456,6 +456,55 @@ impl Repo<'_> {
         flush_read_states(cursors: &[(String, ReadState, bool)]) -> (),
         rust: flush_read_states
     }
+
+    // ── the private-feeds space ──────────────────────────────────────────────
+    //
+    // The record writers aren't here yet: they arrive with the vetted private
+    // records that use them (PR 5), so nothing can write an unvetted record
+    // into a space through `Repo`.
+
+    dispatch! {
+        /// Whether the PDS supports spaces, with or without a grant (§3.2).
+        space_support() -> oauth::space::Support,
+        rust: space_support
+    }
+
+    dispatch! {
+        /// This account's private-feeds spaces.
+        space_list() -> Vec<oauth::space::SpaceRef>,
+        rust: space_list
+    }
+
+    dispatch! {
+        /// Create the personal space; `SpaceAlreadyExists` is success.
+        space_create() -> (oauth::space::SpaceRef, oauth::space::SpaceCreated),
+        rust: space_create
+    }
+
+    dispatch! {
+        /// Delete the space and everything in it.
+        space_delete(space: &oauth::space::SpaceRef) -> (),
+        rust: space_delete
+    }
+
+    dispatch! {
+        /// Every record of `collection` in the space, bounded as the public
+        /// walk is.
+        space_list_records(space: &oauth::space::SpaceRef, collection: &str) -> Vec<oauth::space::SpaceRecord>,
+        rust: space_list_records
+    }
+
+    dispatch! {
+        /// One space record, or `None`.
+        space_get_record(space: &oauth::space::SpaceRef, collection: &str, rkey: &str) -> Option<oauth::space::SpaceRecord>,
+        rust: space_get_record
+    }
+
+    dispatch! {
+        /// Delete one space record.
+        space_delete_record(space: &oauth::space::SpaceRef, collection: &str, rkey: &str) -> (),
+        rust: space_delete_record
+    }
 }
 
 #[cfg(test)]
