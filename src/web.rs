@@ -3440,7 +3440,19 @@ async fn toggle_star(
     // to the caller's subscriptions, so this only ever acts on the caller's feed.
     if let Ok(Some(entry)) = get_entry_by_id(pool, &did, id).await {
         let entry_url = entry.url.clone().unwrap_or_default();
-        if !entry_url.is_empty() {
+        // **A saved entry follows the subscription (§3.4).** Only a feed this
+        // reader doesn't hold privately is starred in the public repo; a
+        // private one's star stays local here (the space is PR 5's).
+        let public_feed = match crate::vetted::PublicFeedRef::of_feed_id(pool, &did, entry.feed_id)
+            .await
+        {
+            Ok(feed) => feed,
+            Err(err) => {
+                warn!(%err, %did, "could not tell whether the feed is private; starred locally only");
+                None
+            }
+        };
+        if let (false, Some(public_feed)) = (entry_url.is_empty(), public_feed) {
             // **The item's id, by the item-id rule (#290)**, the one a
             // readState record names items by (`docs/lexicon.md`): the
             // publisher's id, a standard.site URI, else the link, never a
@@ -3464,9 +3476,9 @@ async fn toggle_star(
             if starred {
                 let mut saved = Saved::new(entry_url.clone(), now_rfc3339());
                 saved.title = entry.title.clone();
-                saved.feed_url = feed_url;
+                saved.feed_url = Some(public_feed.url().to_string());
                 saved.entry_id = item_id;
-                match state.repo().add_saved(&did, &saved).await {
+                match state.repo().add_saved(&did, &public_feed, &saved).await {
                     Ok(rkey) => info!(%did, url = %entry_url, %rkey, "wrote saved record to PDS"),
                     Err(err) => warn!(%err, %did, "PDS saved write failed (starred locally)"),
                 }

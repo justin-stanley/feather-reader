@@ -43,6 +43,7 @@ pub mod metrics;
 pub mod net;
 pub mod network;
 pub mod oauth;
+pub mod private_feed;
 pub mod readstate;
 pub mod repo;
 pub mod runtime_health;

@@ -3201,13 +3201,18 @@ pub(crate) mod tests {
 
         let now = crate::time::now_rfc3339();
         // The publication loop's own selection, so A0 tests what runs.
-        let feed =
-            crate::store::due_feeds_of_kind(&pool, &now, crate::feed::FeedKind::Publication, 50)
-                .await
-                .unwrap()
-                .into_iter()
-                .find(|f| f.url == site)
-                .expect("the publication is not handed to the publication poller");
+        let feed = crate::store::due_feeds_of_kind(
+            &pool,
+            &now,
+            crate::feed::FeedKind::Publication,
+            50,
+            false,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|f| f.url == site)
+        .expect("the publication is not handed to the publication poller");
 
         let client = crate::feed::build_client().unwrap();
         let outcome = crate::feed::poll_feed_by_kind(&pool, &client, &config, &feed)

@@ -364,9 +364,15 @@ impl LoggedUrl<'_> {
 }
 
 impl std::fmt::Display for LoggedUrl<'_> {
+    /// The URL, a private row's stand-in shortened to `private:<8 hex>…` (its
+    /// key prefix, enough to tell rows apart in a log and no more), or the
+    /// marker.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if Self::is_loggable(self.0) {
             f.write_str(self.0)
+        } else if crate::private_feed::is_stand_in(self.0) {
+            let prefix = crate::private_feed::STAND_IN_PREFIX.len();
+            write!(f, "{}…", &self.0[..prefix + 8])
         } else {
             f.write_str(PRIVATE_URL_MARKER)
         }
@@ -1064,6 +1070,22 @@ pub async fn poll_feed_by_kind(
     config: &crate::config::Config,
     feed: &Feed,
 ) -> Result<PollOutcome> {
+    // **A private row is RSS, read with its own URL.** Its `url` is a stand-in
+    // that classifies as nothing in particular, so it never reaches
+    // `FeedKind::of`; its kind was decided from the real URL when it was
+    // stored (`private_feed::upsert_private_feed`).
+    if feed.private {
+        let keys = crate::private_feed::PrivateUrlKeys::from_config(config);
+        return poll_feed_keyed(
+            pool,
+            client,
+            feed,
+            keys.as_ref(),
+            config.max_entries_per_feed,
+            SanitizeLimits::PRODUCTION,
+        )
+        .await;
+    }
     match FeedKind::of(&feed.url) {
         FeedKind::Rss => poll_feed(pool, client, feed, config.max_entries_per_feed).await,
         FeedKind::Publication => poll_publication(pool, client, config, feed).await,
@@ -1953,6 +1975,44 @@ async fn poll_feed_with(
     max_entries_per_feed: i64,
     limits: SanitizeLimits,
 ) -> Result<PollOutcome> {
+    poll_feed_keyed(pool, client, feed, None, max_entries_per_feed, limits).await
+}
+
+/// [`poll_feed_with`], with the keys a private row's URL opens with.
+///
+/// **The URL fetched is [`Feed::fetch_url`], never `feed.url`**, so a stand-in
+/// is never requested: a private row whose URL can't be opened fails the poll
+/// without a request. A private row is fetched without the feed-privacy check
+/// (its URL is private by definition) but behind the same SSRF guard, and its
+/// fetch errors are logged and stored without their text, which names the URL.
+async fn poll_feed_keyed(
+    pool: &SqlitePool,
+    client: &Client,
+    feed: &Feed,
+    keys: Option<&crate::private_feed::PrivateUrlKeys>,
+    max_entries_per_feed: i64,
+    limits: SanitizeLimits,
+) -> Result<PollOutcome> {
+    let target = match feed.fetch_url(keys) {
+        Ok(url) => url,
+        Err(e) => {
+            // The error names the row by id only.
+            tracing::warn!(feed = %LoggedUrl(&feed.url), error = %e, "feed has no URL to fetch");
+            return Ok(PollOutcome::Failed {
+                backoff: backoff_for(1),
+                kind: FailureKind::Fetch,
+                detail: failure_detail(store::PRIVATE_ERROR_DETAIL),
+            });
+        }
+    };
+    // What a log or a stored detail may say about an error on this row.
+    let said = |e: &dyn std::fmt::Display| -> String {
+        if feed.private {
+            store::PRIVATE_ERROR_DETAIL.to_string()
+        } else {
+            format!("{e:#}")
+        }
+    };
     // --- conditional GET (through the SSRF guard) ----------------------------
     // The guard re-validates the scheme + resolved IP of the target and of every
     // redirect hop, so a subscribed feed can't bounce the poller onto an
@@ -1970,14 +2030,19 @@ async fn poll_feed_with(
         }
     }
 
-    let resp = match crate::net::guarded_get(client, &feed.url, &extra).await {
+    let fetched = if feed.private {
+        crate::net::guarded_get_no_privacy(client, &target, &extra).await
+    } else {
+        crate::net::guarded_get(client, &target, &extra).await
+    };
+    let resp = match fetched {
         Ok(r) => r,
         Err(e) => {
-            tracing::warn!(feed = %feed.url, error = %e, "feed fetch failed (or blocked by SSRF guard)");
+            tracing::warn!(feed = %LoggedUrl(&feed.url), error = %said(&e), "feed fetch failed (or blocked by SSRF guard)");
             return Ok(PollOutcome::Failed {
                 backoff: backoff_for(1),
                 kind: FailureKind::Fetch,
-                detail: failure_detail(format!("{e:#}")),
+                detail: failure_detail(said(&e)),
             });
         }
     };
@@ -2010,11 +2075,12 @@ async fn poll_feed_with(
     let body = match crate::net::read_capped(resp).await {
         Ok(b) => b,
         Err(e) => {
-            tracing::warn!(feed = %feed.url, error = %e, "feed body rejected (too large / read error)");
+            // A read error from reqwest says "for url (…)": the private URL.
+            tracing::warn!(feed = %LoggedUrl(&feed.url), error = %said(&e), "feed body rejected (too large / read error)");
             return Ok(PollOutcome::Failed {
                 backoff: backoff_for(1),
                 kind: FailureKind::Body,
-                detail: failure_detail(format!("{e:#}")),
+                detail: failure_detail(said(&e)),
             });
         }
     };
@@ -2034,7 +2100,7 @@ async fn poll_feed_with(
 
     // --- normalize + sanitize ------------------------------------------------
     let Some((entries, sanitize_timed_out)) =
-        normalize_entries(&feed.url, &parsed.entries, limits).await
+        normalize_entries(&target, &parsed.entries, limits).await
     else {
         // Every permit is held by other feeds' abandoned sanitizes: store
         // nothing from this poll (not even its validators) and blame nothing.
@@ -5585,6 +5651,150 @@ xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel><title>Content
             short.starvation.snapshot(),
             (2, None),
             "a permit came free but the instance still reads as starved"
+        );
+    }
+}
+
+/// Private rows on the poll path (`design/SPACES-INTEGRATION.md` §3.5).
+#[cfg(test)]
+mod private_poll_tests {
+    use super::*;
+    use crate::private_feed::{upsert_private_feed, PrivateUrlKeys};
+
+    const KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const RSS: &[u8] = br#"<?xml version="1.0"?><rss version="2.0"><channel><title>Private</title>
+<link>https://private.example/</link>
+<item><title>One</title><link>https://private.example/1</link><guid>p-1</guid></item>
+</channel></rss>"#;
+
+    fn config(key: Option<&str>) -> crate::config::Config {
+        let mut config = crate::config::Config::default();
+        config.oauth.encryption_key = key.map(str::to_owned);
+        config
+    }
+
+    async fn private_row(pool: &SqlitePool, url: &str) -> Feed {
+        let keys = PrivateUrlKeys::new(KEY).unwrap();
+        let id = upsert_private_feed(pool, &keys, url).await.unwrap();
+        sqlx::query_as("SELECT * FROM feeds WHERE id = ?1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// **A stand-in is never fetched.** Without the key the row can't be
+    /// opened, so the poll fails before any request, and says nothing more.
+    #[tokio::test]
+    async fn a_private_row_without_the_key_fails_without_a_request() {
+        let pool = crate::store::init_url("sqlite::memory:").await.unwrap();
+        crate::store::init_schema(&pool).await.unwrap();
+        let feed = private_row(
+            &pool,
+            "https://private.invalid/feed.xml?token=s3cr3t-012345",
+        )
+        .await;
+        let client = build_client().unwrap();
+        let outcome = poll_feed_by_kind(&pool, &client, &config(None), &feed)
+            .await
+            .unwrap();
+        match outcome {
+            PollOutcome::Failed { kind, detail, .. } => {
+                assert_eq!(kind, FailureKind::Fetch);
+                assert_eq!(detail, crate::store::PRIVATE_ERROR_DETAIL);
+            }
+            other => panic!("expected a failure, got {other:?}"),
+        }
+    }
+
+    /// **The poller fetches the real URL** (`Feed::fetch_url`), through the
+    /// SSRF guard but not the privacy check, and stores what it read.
+    #[tokio::test]
+    async fn a_private_row_is_fetched_from_its_real_url() {
+        let (base, log) = crate::net::tests::serve_json_capturing(RSS.to_vec()).await;
+        let port: u16 = base
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .trim_end_matches('/')
+            .parse()
+            .unwrap();
+        crate::net::test_host_override(
+            "private-feed.test",
+            std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        );
+        let url = format!("http://private-feed.test:{port}/feed.xml?token=s3cr3t-0123456789");
+        assert!(
+            classify_feed_privacy(&url).is_private(),
+            "the test URL must be private"
+        );
+        let pool = crate::store::init_url("sqlite::memory:").await.unwrap();
+        crate::store::init_schema(&pool).await.unwrap();
+        let feed = private_row(&pool, &url).await;
+        let client = build_client().unwrap();
+
+        let outcome = poll_feed_by_kind(&pool, &client, &config(Some(KEY)), &feed)
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, PollOutcome::Updated { new_entries: 1 }),
+            "{outcome:?}"
+        );
+        let requests = log.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].starts_with("GET /feed.xml?token=s3cr3t-0123456789 "),
+            "{}",
+            requests[0]
+        );
+        let entries: i64 = sqlx::query_scalar("SELECT count(*) FROM entries WHERE feed_id = ?1")
+            .bind(feed.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(entries, 1);
+    }
+
+    /// The same URL in a PUBLIC row is still refused by the poller's privacy
+    /// check: only a private row skips it.
+    #[tokio::test]
+    async fn a_public_row_with_a_private_url_is_still_refused() {
+        let pool = crate::store::init_url("sqlite::memory:").await.unwrap();
+        crate::store::init_schema(&pool).await.unwrap();
+        let url = "https://private.invalid/feed.xml?token=s3cr3t-0123456789";
+        sqlx::query("INSERT INTO feeds (url, kind) VALUES (?1, 'rss')")
+            .bind(url)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let feed = crate::store::get_feed_by_url(&pool, url)
+            .await
+            .unwrap()
+            .unwrap();
+        let client = build_client().unwrap();
+        let outcome = poll_feed_by_kind(&pool, &client, &config(Some(KEY)), &feed)
+            .await
+            .unwrap();
+        match outcome {
+            PollOutcome::Failed { detail, .. } => {
+                assert!(detail.contains("private"), "{detail}")
+            }
+            other => panic!("expected the privacy refusal, got {other:?}"),
+        }
+    }
+
+    /// **`LoggedUrl` shows a stand-in as its key prefix**, never whole.
+    #[test]
+    fn logged_url_shows_the_stand_in_prefix() {
+        let stand_in = crate::private_feed::stand_in(&"ab".repeat(32));
+        let shown = LoggedUrl(&stand_in).to_string();
+        assert_eq!(shown, "private:abababab…");
+        assert!(!LoggedUrl::is_loggable(&stand_in));
+        // Not a stand-in: the marker, as before.
+        assert_eq!(LoggedUrl("private:abc").to_string(), PRIVATE_URL_MARKER);
+        assert_eq!(
+            LoggedUrl("https://example.com/feed.xml").to_string(),
+            "https://example.com/feed.xml"
         );
     }
 }
