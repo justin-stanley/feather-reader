@@ -1,11 +1,35 @@
 <li class="manage-row">
   <span class="manage-row-meta">
     <span class="manage-row-title">{{ feed.title }}</span>
-    {#- A private feed's address is its secret; the row never shows it, and
-        its rename and unsubscribe go to the space, not these public forms. -#}
+    {#- A private feed's address is its secret; the row never shows it. -#}
     <span class="manage-row-url">{% if feed.private %}Private feed{% else %}{{ feed.url }}{% endif %}</span>
   </span>
-  {% if !feed.rkey.is_empty() && !feed.private %}
+  {% if feed.private && !feed.rkey.is_empty() %}
+    {#- Its rename and unsubscribe go to the space, and carry no URL: the
+        secret never reaches the page to be posted back. -#}
+    <details class="feed-menu">
+      <summary class="btn-quiet">Rename</summary>
+      <form method="post" action="/private-subscriptions/{{ feed.rkey }}/rename" class="inline-form feed-edit">
+        <input type="hidden" name="seen_title" value="{{ feed.title }}" />
+        <label class="visually-hidden" for="title-{{ feed.rkey }}">Title</label>
+        <input class="input" id="title-{{ feed.rkey }}" type="text" name="title" value="{{ feed.title }}" />
+        {% if !folder_options.is_empty() %}
+          <input type="hidden" name="seen_folder" value="{% if let Some(f) = feed.folder %}{{ f }}{% endif %}" />
+          <label class="visually-hidden" for="folder-{{ feed.rkey }}">Folder</label>
+          <select class="select" id="folder-{{ feed.rkey }}" name="folder">
+            <option value=""{% if feed.folder.is_none() %} selected{% endif %}>No folder</option>
+            {% for f in folder_options %}
+              <option value="{{ f.uri }}"{% if feed.folder.as_deref() == Some(f.uri.as_str()) %} selected{% endif %}>{{ f.name }}</option>
+            {% endfor %}
+          </select>
+        {% endif %}
+        <button class="btn-quiet" type="submit">Save</button>
+      </form>
+    </details>
+    <form method="post" action="/private-subscriptions/{{ feed.rkey }}/delete" class="inline-form">
+      <button class="btn-quiet btn-danger-quiet" type="submit">Unsubscribe</button>
+    </form>
+  {% else if !feed.rkey.is_empty() %}
     <details class="feed-menu">
       <summary class="btn-quiet">Rename</summary>
       <form method="post" action="/subscriptions/{{ feed.rkey }}/rename" class="inline-form feed-edit">

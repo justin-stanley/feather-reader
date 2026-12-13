@@ -100,7 +100,7 @@ impl Repo<'_> {
     }
 
     /// Create a record, letting the PDS assign the key.
-    pub async fn space_create_record<T: crate::vetted::WritableRecord>(
+    pub async fn space_create_record<T: crate::vetted::SpaceRecord>(
         &self,
         space: &SpaceRef,
         collection: &str,
@@ -120,7 +120,7 @@ impl Repo<'_> {
 
     /// Create or replace a record at a known key. No `swapRecord` (§3.3): a
     /// concurrent edit from another client is overwritten.
-    pub async fn space_put_record<T: crate::vetted::WritableRecord>(
+    pub async fn space_put_record<T: crate::vetted::SpaceRecord>(
         &self,
         space: &SpaceRef,
         collection: &str,
@@ -653,11 +653,21 @@ mod tests {
         SpaceRef::personal(DID).unwrap()
     }
 
-    fn subscription(url: &str) -> crate::vetted::VettedSubscription {
-        crate::vetted::VettedSubscription::new(&crate::lexicon::Subscription::new(
-            url.to_string(),
-            "2026-12-12T19:07:46Z",
-        ))
+    fn subscription(url: &str) -> crate::vetted::PrivateSubscription {
+        let grant = crate::oauth::scope::SpaceGrant::parse(
+            &format!(
+                "{} {}",
+                crate::oauth::scope::BASE_SCOPE,
+                crate::oauth::scope::PRIVATE_FEEDS_SCOPE
+            ),
+            DID,
+        )
+        .expect("the requested scope parses as a grant");
+        crate::vetted::PrivateSubscription::new(
+            &grant,
+            &crate::lexicon::Subscription::new(url.to_string(), "2026-12-12T19:07:46Z"),
+        )
+        .unwrap()
     }
 
     /// **Every call, against the shapes round b captured.** The bodies and

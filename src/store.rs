@@ -3332,6 +3332,32 @@ async fn replace_sub_refs_of(
     Ok(())
 }
 
+/// Add one private `sub_ref` for `did`: a private subscribe the space has
+/// just accepted, so it reads at once rather than after the next sync.
+/// Returns whether it was new.
+pub async fn add_private_sub_ref(pool: &SqlitePool, did: &str, feed_id: i64) -> Result<bool> {
+    let done =
+        sqlx::query("INSERT OR IGNORE INTO sub_ref (did, feed_id, private) VALUES (?1, ?2, 1)")
+            .bind(did)
+            .bind(feed_id)
+            .execute(pool)
+            .await
+            .with_context(|| format!("insert private sub_ref {did}/{feed_id}"))?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// Whether `did` already subscribes to `feed_id` privately.
+pub async fn holds_private_sub_ref(pool: &SqlitePool, did: &str, feed_id: i64) -> Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sub_ref WHERE did = ?1 AND feed_id = ?2 AND private = 1)",
+    )
+    .bind(did)
+    .bind(feed_id)
+    .fetch_one(pool)
+    .await
+    .context("checking for a private sub_ref")
+}
+
 /// Whether `did` currently subscribes to the feed `feed_id` owns
 /// (i.e. a `sub_ref` row exists). The authorization primitive behind every
 /// per-DID scoped read/mutation.
