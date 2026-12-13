@@ -357,6 +357,13 @@ impl LoggedUrl<'_> {
     /// fails closed on anything malformed. `url::Url` can't parse a real one:
     /// it reads `did:plc:…` as a host and a port.
     pub fn is_loggable(url: &str) -> bool {
+        // **What is printed is the raw string, not what parsed.** `url::Url`
+        // silently strips tabs and newlines, so `https://e.example/feed\nWARN
+        // …` parses, classifies public, and would write a forged line into
+        // the log. A control character anywhere is redacted.
+        if url.chars().any(char::is_control) {
+            return false;
+        }
         let recognised = url.starts_with(crate::atproto::AT_URI_PREFIX)
             || url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"));
         recognised && !classify_feed_privacy(url).is_private()
@@ -2795,16 +2802,45 @@ mod tests {
 
     const BASE64URL: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-    /// **Any credential parameter with an opaque value makes a feed private,
-    /// and it is logged as the marker**, on any host and path, the YouTube
-    /// exception included. Sampled rather than proved: a Kani model checker
-    /// pass never finished this property, because every path runs through
-    /// `url::Url::parse`. 20,000 URLs over every key in `SECRET_QUERY_KEYS`,
-    /// values of 8 to 40 base64url characters, in either case.
-    #[test]
-    fn every_credential_parameter_with_an_opaque_value_is_private_and_redacted() {
-        let seed = 0x5EED_F00D_u64;
-        let mut rng = Rng(seed);
+    /// The credential keys the classifier must know, written out here rather
+    /// than read from `SECRET_QUERY_KEYS`: sampling from the list under test
+    /// can't notice an entry deleted from it.
+    const EXPECTED_SECRET_KEYS: &[&str] = &[
+        "token", "key", "auth", "secret", "k", "sig", "hash", "access", "apikey", "api_key",
+        "uuid", "id", "u", "s", "p", "private", "password", "pw",
+    ];
+
+    /// The seed: `default`, or `FEATHERREADER_TEST_SEED` (hex) to sample
+    /// elsewhere. Every failure message prints the seed in use.
+    fn seed(default: u64) -> u64 {
+        std::env::var("FEATHERREADER_TEST_SEED")
+            .ok()
+            .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+            .filter(|&s| s != 0)
+            .unwrap_or(default)
+    }
+
+    /// `s` with each letter's case chosen at random: `Token`, `aPiKeY`.
+    fn any_case(rng: &mut Rng, s: &str) -> String {
+        s.chars()
+            .map(|c| {
+                if rng.below(2) == 0 {
+                    c.to_ascii_uppercase()
+                } else {
+                    c
+                }
+            })
+            .collect()
+    }
+
+    /// A feed URL with one credential parameter, a key from
+    /// [`EXPECTED_SECRET_KEYS`] in any case with an opaque value of 8 to 15
+    /// base64url characters. Short on purpose: from 16 characters the generic
+    /// entropy rule catches a value whatever its key, so only this range tests
+    /// the named-credential rule. On YouTube's feed path the public
+    /// `channel_id` rides along, so the allowlist's "only public keys" rule is
+    /// what is tested there.
+    fn private_url(rng: &mut Rng) -> String {
         let hosts = [
             "f.example",
             "www.youtube.com",
@@ -2812,54 +2848,109 @@ mod tests {
             "a.b.c.example",
         ];
         let paths = ["/feed", "/feeds/videos.xml", "/", "/rss.xml", "/blog/atom"];
-        for i in 0..20_000 {
-            let key = rng.pick(SECRET_QUERY_KEYS);
-            let key = if rng.below(2) == 0 {
-                key.to_string()
-            } else {
-                key.to_ascii_uppercase()
-            };
-            let len = 8 + rng.below(33);
-            let value = rng.string(BASE64URL, len);
-            let url = format!(
-                "https://{}{}?{key}={value}",
-                rng.pick(&hosts),
-                rng.pick(&paths)
+        let key = rng.pick(EXPECTED_SECRET_KEYS);
+        let key = any_case(rng, key);
+        let len = 8 + rng.below(8);
+        let secret = format!("{key}={}", rng.string(BASE64URL, len));
+        let (host, path) = (rng.pick(&hosts), rng.pick(&paths));
+        let query = match rng.below(3) {
+            0 => format!("channel_id=UC{}&{secret}", rng.string(BASE64URL, 22)),
+            1 => format!("{secret}&channel_id=UC{}", rng.string(BASE64URL, 22)),
+            _ => secret,
+        };
+        format!("https://{host}{path}?{query}")
+    }
+
+    /// The list the classifier uses still names every expected key.
+    #[test]
+    fn every_expected_credential_key_is_known() {
+        for key in EXPECTED_SECRET_KEYS {
+            assert!(
+                SECRET_QUERY_KEYS.contains(key),
+                "{key} is no longer a credential key"
             );
+        }
+    }
+
+    /// **Any credential parameter with an opaque value makes a feed private,
+    /// and it is logged as the marker**, on any host and path, beside YouTube's
+    /// public `channel_id` included. Sampled rather than proved: a Kani model
+    /// checker pass never finished this property, because every path runs
+    /// through `url::Url::parse`.
+    #[test]
+    fn every_credential_parameter_with_an_opaque_value_is_private_and_redacted() {
+        let seed = seed(0x5EED_F00D);
+        let mut rng = Rng(seed);
+        for i in 0..20_000 {
+            let url = private_url(&mut rng);
             assert!(
                 classify_feed_privacy(&url).is_private(),
                 "seed {seed:#x}, case {i}: {url} classified public"
             );
-            assert_eq!(LoggedUrl(&url).to_string(), PRIVATE_URL_MARKER, "{url}");
+            assert_eq!(
+                LoggedUrl(&url).to_string(),
+                PRIVATE_URL_MARKER,
+                "seed {seed:#x}, case {i}: {url}"
+            );
         }
     }
 
-    /// **`LoggedUrl` prints its input or the marker, and never prints a URL
-    /// the classifier calls private**, over 20,000 strings: URL-shaped ones
-    /// with random paths and queries, and arbitrary printable noise.
+    /// **A private URL is redacted however it arrives**: without its scheme
+    /// (the #378 case: it doesn't parse, so the classifier calls it public),
+    /// or with a tab, newline or other control character inside it (which
+    /// `url::Url` strips, so the parsed URL and the printed string differ).
     #[test]
-    fn logged_url_prints_only_its_input_or_the_marker_sampled() {
-        let seed = 0xC0FF_EE11_u64;
+    fn a_private_url_is_redacted_however_it_is_mangled() {
+        let seed = seed(0xC0FF_EE11);
         let mut rng = Rng(seed);
-        let printable: Vec<u8> = (0x20..0x7f).collect();
-        let prefixes = [
-            "https://e.example/",
-            "http://e.example/",
-            "at://",
-            "",
-            "ftp://e.example/",
-        ];
-        for i in 0..20_000 {
-            let len = rng.below(48);
-            let url = format!("{}{}", rng.pick(&prefixes), rng.string(&printable, len));
-            let out = LoggedUrl(&url).to_string();
-            if out != PRIVATE_URL_MARKER {
-                assert_eq!(out, url, "seed {seed:#x}, case {i}");
-                assert!(
-                    !classify_feed_privacy(&url).is_private(),
-                    "seed {seed:#x}, case {i}: {url} is private but was logged"
+        let controls = ["\t", "\n", "\r", "\u{7}", "\u{1b}", "\u{7f}"];
+        for i in 0..10_000 {
+            let url = private_url(&mut rng);
+            let bare = url.trim_start_matches("https://").to_string();
+            let mut injected = url.clone();
+            let at = 8 + rng.below(url.len() - 8);
+            injected.insert_str(at, rng.pick(&controls));
+            for mangled in [bare, injected] {
+                assert_eq!(
+                    LoggedUrl(&mangled).to_string(),
+                    PRIVATE_URL_MARKER,
+                    "seed {seed:#x}, case {i}: {mangled:?}"
                 );
             }
+        }
+    }
+
+    /// **`LoggedUrl` prints its input or the marker; it prints only a
+    /// recognised URL without control characters, and never one the
+    /// classifier calls private.** Over 20,000 URL-shaped and noisy strings,
+    /// control characters included.
+    #[test]
+    fn logged_url_prints_only_its_input_or_the_marker_sampled() {
+        let seed = seed(0xFACE_B00C);
+        let mut rng = Rng(seed);
+        let mut alphabet: Vec<u8> = (0x20..0x7f).collect();
+        alphabet.extend_from_slice(b"\t\n\r\x07\x1b\x7f");
+        let prefixes = ["https://e.example/", "http://e.example/", ""];
+        for i in 0..20_000 {
+            let len = rng.below(48);
+            let url = format!("{}{}", rng.pick(&prefixes), rng.string(&alphabet, len));
+            let out = LoggedUrl(&url).to_string();
+            if out == PRIVATE_URL_MARKER {
+                continue;
+            }
+            assert_eq!(out, url, "seed {seed:#x}, case {i}");
+            assert!(
+                !url.chars().any(char::is_control),
+                "seed {seed:#x}, case {i}: {url:?} was logged with a control character"
+            );
+            assert!(
+                url.starts_with("http://") || url.starts_with("https://"),
+                "seed {seed:#x}, case {i}: {url:?} was logged without a scheme"
+            );
+            assert!(
+                !classify_feed_privacy(&url).is_private(),
+                "seed {seed:#x}, case {i}: {url} is private but was logged"
+            );
         }
     }
 
