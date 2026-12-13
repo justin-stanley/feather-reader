@@ -12,6 +12,7 @@
 use anyhow::{bail, Context as _, Result};
 
 use super::runtime::OauthRuntime;
+use super::scope::ScopeRequest;
 use super::{client_auth, discovery, dpop, flow, keys, request, store, token};
 
 /// Longest a pending login may sit before it is swept.
@@ -52,6 +53,7 @@ pub async fn start(
         pool,
         subject,
         now,
+        ScopeRequest::Base,
         |subject| async move {
             super::resolve::resolve(&runtime.resolver, http, &subject, &runtime.plc_directory).await
         },
@@ -109,6 +111,7 @@ async fn start_with<R, RFut, D, DFut, P, PFut>(
     pool: &sqlx::SqlitePool,
     subject: &str,
     now: i64,
+    request: ScopeRequest,
     resolve: R,
     discover: D,
     push: P,
@@ -121,6 +124,11 @@ where
     P: FnOnce(ParPost) -> PFut,
     PFut: std::future::Future<Output = Result<request::PostOutcome>>,
 {
+    // First, before anything leaves the process: a scope the metadata doesn't
+    // list would only be refused by the authorization server, after a resolve
+    // and a discovery that leave nothing to show for it.
+    let scope = runtime.client.request_scope(request)?;
+
     let account = resolve(subject.to_string())
         .await
         .with_context(|| format!("resolving {subject:?}"))?;
@@ -148,7 +156,7 @@ where
 
     let mut params = flow::par_params(&flow::ParRequest {
         redirect_uri: &super::metadata::redirect_uri(&runtime.client),
-        scope: runtime.client.scope_str(),
+        scope: &scope,
         state: &state,
         code_challenge: &flow::pkce_challenge(&verifier),
         login_hint: Some(subject),
@@ -200,7 +208,7 @@ where
             auth_method: runtime.auth_method.as_str().to_string(),
             auth_kid: runtime.client_key.as_ref().map(|k| k.kid().to_string()),
             redirect_uri: super::metadata::redirect_uri(&runtime.client),
-            requested_scope: runtime.client.scope_str().to_string(),
+            requested_scope: scope,
             request_uri: par.request_uri.clone(),
             app_return_to: None,
             expires_at: pending_expiry(now, par.expires_in),
@@ -922,8 +930,14 @@ mod tests {
 
     /// A runtime serving `public_url`, with the same codec key as the pool.
     fn runtime_at(public_url: &str) -> crate::oauth::runtime::OauthRuntime {
+        runtime_with(public_url, false)
+    }
+
+    /// [`runtime_at`], choosing `FEATHERREADER_PRIVATE_FEEDS`.
+    fn runtime_with(public_url: &str, private_feeds: bool) -> crate::oauth::runtime::OauthRuntime {
         crate::oauth::runtime::OauthRuntime::new(&crate::config::Config {
             public_url: public_url.into(),
+            private_feeds,
             oauth: crate::config::OauthConfig {
                 encryption_key: Some(TEST_KEY.to_string()),
                 // **Off the repo root.** `key_path` defaults to a RELATIVE
@@ -999,6 +1013,21 @@ mod tests {
         Result<StartedLogin>,
         std::sync::Arc<std::sync::Mutex<Vec<ParPost>>>,
     ) {
+        run_start_scoped(runtime, pool, now, server, par, ScopeRequest::Base).await
+    }
+
+    /// [`run_start_against`] for a chosen [`ScopeRequest`].
+    async fn run_start_scoped(
+        runtime: &crate::oauth::runtime::OauthRuntime,
+        pool: &sqlx::SqlitePool,
+        now: i64,
+        server: discovery::AuthorizationServer,
+        par: request::PostOutcome,
+        scope: ScopeRequest,
+    ) -> (
+        Result<StartedLogin>,
+        std::sync::Arc<std::sync::Mutex<Vec<ParPost>>>,
+    ) {
         let pushed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = std::sync::Arc::clone(&pushed);
         let r = start_with(
@@ -1006,6 +1035,7 @@ mod tests {
             pool,
             "alice.example.com",
             now,
+            scope,
             |_subject| async move { Ok(started_account()) },
             move |_pds, _method, expected| async move {
                 // The mirror image of the callback's mix-up re-check: this side
@@ -1225,7 +1255,12 @@ mod tests {
             pending.redirect_uri,
             crate::oauth::metadata::redirect_uri(&runtime.client)
         );
-        assert_eq!(pending.requested_scope, runtime.client.scope_str());
+        assert_eq!(pending.requested_scope, crate::oauth::scope::BASE_SCOPE);
+        assert_eq!(
+            param(req, "scope"),
+            Some(crate::oauth::scope::BASE_SCOPE),
+            "a plain sign-in must ask for the base scope only",
+        );
 
         // The browser is sent to the discovered endpoint, carrying the
         // request_uri the server just issued.
@@ -1249,6 +1284,67 @@ mod tests {
         Ok(())
     }
 
+    /// **The opt-in asks for the space, and the pending row records that it
+    /// did.** The callback (PR 4) tells an opt-in from a sign-in by this row.
+    #[tokio::test]
+    async fn a_private_feeds_start_pushes_and_stores_the_widened_scope() -> Result<()> {
+        let pool = empty_pool().await;
+        let runtime = runtime_with("https://app.example.com", true);
+        let now = 1_700_000_000;
+        let widened = format!(
+            "{} {}",
+            crate::oauth::scope::BASE_SCOPE,
+            crate::oauth::scope::PRIVATE_FEEDS_SCOPE
+        );
+
+        let (started, pushed) = run_start_scoped(
+            &runtime,
+            &pool,
+            now,
+            started_server(),
+            par_ok(),
+            ScopeRequest::PrivateFeeds,
+        )
+        .await;
+        started?;
+        let scope = {
+            let c = pushed.lock().unwrap();
+            param(&c[0].params, "scope").map(str::to_owned)
+        };
+        assert_eq!(scope.as_deref(), Some(widened.as_str()));
+
+        let pending =
+            crate::oauth::store::take_pending(&pool, &runtime.codec, &pushed_state(&pushed), now)
+                .await?
+                .expect("a pending row");
+        assert_eq!(pending.requested_scope, widened);
+        Ok(())
+    }
+
+    /// With the flag off the opt-in can't start, and it fails before anything
+    /// is resolved, discovered or pushed.
+    #[tokio::test]
+    async fn a_private_feeds_start_is_refused_with_the_flag_off() {
+        let pool = empty_pool().await;
+        let runtime = runtime_at("https://app.example.com");
+        let r = start_with(
+            &runtime,
+            &pool,
+            "alice.example.com",
+            1_700_000_000,
+            ScopeRequest::PrivateFeeds,
+            |_s| async move { panic!("resolved a subject for a request that can't be made") },
+            |_p, _m, _e| async move { panic!("discovered a server for a request that can't be made") },
+            |_req: ParPost| async move { panic!("pushed a request the metadata doesn't allow") },
+        )
+        .await;
+        let err = r.err().expect("refused");
+        assert!(
+            format!("{err:#}").contains("FEATHERREADER_PRIVATE_FEEDS"),
+            "{err:#}"
+        );
+    }
+
     /// **A failed PAR push stores nothing.**
     ///
     /// A pending row written before the server accepted would leave a sealed
@@ -1266,6 +1362,7 @@ mod tests {
             &pool,
             "alice.example.com",
             1_700_000_000,
+            ScopeRequest::Base,
             |_s| async move { Ok(started_account()) },
             |_p, _m, _e| async move { Ok(started_server()) },
             move |req: ParPost| {

@@ -50,6 +50,7 @@
 //! | `FEATHERREADER_OAUTH_ENCRYPTION_KEY` | *(unset = plaintext)* | At-rest encryption for the signing key and stored sessions. Generate it, do not choose it — `openssl rand -hex 32`. The value is stretched with a single SHA-256 (pinned: it is the key derivation every stored secret was sealed with), so its entropy is the ceiling, and the adversary this protects against is someone holding a volume snapshot with all the time in the world. |
 //! | `FEATHERREADER_PLC_DIRECTORY`     | `https://plc.directory` | Directory used to resolve `did:plc` documents. |
 //! | `FEATHERREADER_OAUTH_SCOPE`       | `atproto transition:generic` | Scope requested at login. Part of the dev `client_id`, so changing it changes the client's identity in dev. |
+//! | `FEATHERREADER_PRIVATE_FEEDS`     | `false`             | Whether the client metadata also lists the private-feeds space scope, so a user can opt in to private feeds. Sign-in still asks for the scope above only. Listing it changes the dev `client_id` (it embeds the scope); the production one is the metadata URL and doesn't move. Refused alongside an `FEATHERREADER_OAUTH_SCOPE` that already names a `space:`. Private feeds are still in development: nothing yet offers the opt-in. |
 //!
 //! Sessions:
 //!
@@ -190,6 +191,11 @@ pub struct Config {
     /// publications, and which are `Unsupported` and never polled, is decided
     /// once by [`crate::feed::FeedKind::of`].
     pub standard_site: bool,
+    /// Whether the client may request the private-feeds space
+    /// (`design/SPACES-INTEGRATION.md` §3.1). From
+    /// `FEATHERREADER_PRIVATE_FEEDS`, default **off**. Off, the published
+    /// metadata and the dev `client_id` are exactly what they were before.
+    pub private_feeds: bool,
     /// Base URL of the atproto handle resolver (`com.atproto.identity.resolveHandle`),
     /// no trailing slash. Used by the pre-handshake beta gate to turn a submitted
     /// handle into a DID so an existing seat can be honored on a cookie-less first
@@ -254,7 +260,7 @@ const DEFAULT_PLC_DIRECTORY: &str = "https://plc.directory";
 
 /// The scope the reader needs: `atproto` for identity, `transition:generic` for
 /// the `com.atproto.repo.*` writes.
-const DEFAULT_OAUTH_SCOPE: &str = "atproto transition:generic";
+const DEFAULT_OAUTH_SCOPE: &str = crate::oauth::scope::BASE_SCOPE;
 
 impl Default for OauthConfig {
     fn default() -> Self {
@@ -338,6 +344,7 @@ impl Default for Config {
             // Off by default. The flag gates STORING an at:// feed; a stored
             // publication is polled whatever it says (see `feed::FeedKind`).
             standard_site: false,
+            private_feeds: false,
             dev_did: None,
             resolver_base: crate::atproto::DEFAULT_RESOLVER_HOST.to_string(),
             bot_secret: None,
@@ -564,6 +571,11 @@ impl Config {
             defaults.standard_site,
         )?;
 
+        let private_feeds = parse_private_feeds(
+            env_opt("FEATHERREADER_PRIVATE_FEEDS").as_deref(),
+            defaults.private_feeds,
+        )?;
+
         let show_adoption = match env_opt("FEATHERREADER_SHOW_ADOPTION") {
             Some(raw) => parse_bool(&raw).with_context(|| {
                 format!("FEATHERREADER_SHOW_ADOPTION: expected a boolean, got {raw:?}")
@@ -574,6 +586,7 @@ impl Config {
         let config = Self {
             oauth,
             standard_site,
+            private_feeds,
             bind,
             db_path,
             public_url,
@@ -781,6 +794,16 @@ fn parse_standard_site(raw: Option<&str>, default: bool) -> Result<bool> {
     match raw {
         Some(raw) => parse_bool(raw)
             .with_context(|| format!("FEATHERREADER_STANDARD_SITE={raw:?} is not a boolean")),
+        None => Ok(default),
+    }
+}
+
+/// Decide `FEATHERREADER_PRIVATE_FEEDS` from its raw value, as
+/// [`parse_standard_site`] does for its flag.
+fn parse_private_feeds(raw: Option<&str>, default: bool) -> Result<bool> {
+    match raw {
+        Some(raw) => parse_bool(raw)
+            .with_context(|| format!("FEATHERREADER_PRIVATE_FEEDS={raw:?} is not a boolean")),
         None => Ok(default),
     }
 }
@@ -1228,6 +1251,31 @@ mod tests {
         let err = parse_standard_site(Some("maybe"), false).unwrap_err();
         assert!(
             format!("{err:#}").contains("FEATHERREADER_STANDARD_SITE"),
+            "the error must name the variable: {err:#}"
+        );
+    }
+
+    /// **`FEATHERREADER_PRIVATE_FEEDS` is off unless it is set on.** Unset must
+    /// mean off, or every deployment would start publishing a wider scope.
+    #[test]
+    fn private_feeds_is_off_unless_set_on() {
+        assert!(
+            !Config::default().private_feeds,
+            "the shipped default must be off"
+        );
+        assert!(
+            !parse_private_feeds(None, false).unwrap(),
+            "unset must mean off"
+        );
+        assert!(
+            parse_private_feeds(None, true).unwrap(),
+            "unset must follow the default"
+        );
+        assert!(!parse_private_feeds(Some("off"), true).unwrap());
+        assert!(parse_private_feeds(Some("1"), false).unwrap());
+        let err = parse_private_feeds(Some("maybe"), false).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("FEATHERREADER_PRIVATE_FEEDS"),
             "the error must name the variable: {err:#}"
         );
     }
