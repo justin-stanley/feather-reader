@@ -22,8 +22,12 @@ folder, which marked every feed read** (#347); it now marks exactly the list
 on screen and returns to it. Adds an **All feeds** entry to the sidebar (#346).
 Also clears six RustSec advisories (#367), among them a sanitizer fix in
 `ammonia`, the only XSS defence for article bodies, and replaces the
-unmaintained `chrono` with `jiff`. No schema change: **rolling back to 0.5.2
-is seamless.** Shipped to staging first (#294) as `v0.5.3-rc.1`.
+unmaintained `chrono` with `jiff`. **Refused private feed URLs no longer reach
+the log** (#378): turning a paid feed away had logged its token. Three more
+advisories in `serde_json` are cleared (#379), and the production image builds
+on Rust 1.100. No schema change: **rolling back to 0.5.2 is seamless.**
+Shipped to staging first (#294) as `v0.5.3-rc.1`, then `v0.5.3-rc.2` with the
+log fix and the dependency updates.
 
 ### Upgrade notes
 
@@ -53,6 +57,27 @@ is seamless.** Shipped to staging first (#294) as `v0.5.3-rc.1`.
   (`sessionStorage`) on `pagehide` and puts it back on load; without storage
   the rail starts at the top, as before. Checked in Chromium across a real
   navigation.
+- **Refused private feed URLs were written to the log, token included**
+  (#378). Refusing a private or paid feed kept its token out of the cache
+  and the PDS, then logged the URL in the line saying so. Nine sites in
+  `web.rs` did it or could:
+  - the privacy refusals at add, after autodiscovery (the resolved URL, the
+    likeliest real token), at rename, and on OPML import;
+  - the non-storable refusals at repoint and after autodiscovery;
+  - both `at://` paste refusals;
+  - the add path's resolve failure, whose error also quotes the input.
+
+  `feed::LoggedUrl` prints `<private feed url>` unless the URL is
+  recognisably public: an `at://` URI, or one that parses as http(s), that
+  the classifier calls public. It fails closed because the classifier
+  doesn't: it calls a string it can't parse public, so a tokened URL pasted
+  without its scheme was logged in full. The sites that have just matched
+  `Private` log the marker directly. Each site's test captures that
+  request's log output and asserts the refusal was logged, the token is
+  absent and the marker is present; all failed before the fix. Found in
+  planning private feeds (`design/SPACES-INTEGRATION.md` on the spaces
+  branch). Other log lines that print feed URLs are left to that work, which
+  brings private URLs into the cache.
 
 ### Changes
 
@@ -94,6 +119,10 @@ is seamless.** Shipped to staging first (#294) as `v0.5.3-rc.1`.
   version, outside the tree, with no lifecycle scripts. Removing any one of
   the fixes above fails it. Locally:
   `cargo test --lib browser_smoke -- --ignored --nocapture`.
+- **`Swatinem/rust-cache` pinned to its v2.9.3 release commit** (#380). The
+  five steps were pinned to a commit no upstream tag carries, and Dependabot
+  proposed `master`'s head, also untagged, both labelled `# v2`. The pin is
+  now the commit the `v2` tag resolves to, so Dependabot proposes releases.
 
 ### Security
 
@@ -117,6 +146,17 @@ is seamless.** Shipped to staging first (#294) as `v0.5.3-rc.1`.
     the parser still has to match. Two differences, both deliberate: a leap
     second (`:60`) reads as `:59`, and `9999-12-31T23:59:59Z`, past `jiff`'s
     range, is refused rather than clamped.
+- **`serde_json` → 1.0.157 (RUSTSEC-2026-0649, -0650, -0659; #379)**, in all
+  three workspaces: root and bench were on 1.0.154, the invite bot on 1.0.150.
+  The advisories (2026-12-06): parsing a `Value` from untrusted input can
+  overflow the stack (-0650), which is the reader's case, since feeds, PDS
+  records and OAuth metadata are all untrusted JSON; a `RawValue` read from a
+  map skips validation (-0649); a `bool` map key can produce a non-UTF-8 error
+  message (-0659).
+- **Yanked releases replaced (#379):** `serde`, `serde_core` and
+  `serde_derive` 1.0.229 → 1.0.230, `pin-project-lite` 0.2.17 → 0.2.19,
+  `ecdsa` 0.17.0 → 0.17.1. `cargo audit -D warnings` fails on a yanked
+  version, which had turned every PR's audit jobs red.
 
 ### Dependencies
 
@@ -127,6 +167,15 @@ is seamless.** Shipped to staging first (#294) as `v0.5.3-rc.1`.
 - Actions (#366): eight updates, among them `docker/login-action` 4.7.0 →
   4.8.0 and `ossf/scorecard-action` 2.5.0 → 2.6.0; `github/codeql-action`,
   `actions/dependency-review-action` and `taiki-e/install-action` re-pinned.
+- **Production image, for rc.2 (#382, #375):** the build stage moves from
+  `rust:1.99-bookworm` to `rust:1.100-bookworm`, so 0.5.3 is compiled by a
+  newer Rust than rc.1 was; `caddy` 2.11.7 → 2.11.9; `debian:bookworm-slim`
+  re-pinned again.
+- Crates (#381): `ammonia` 4.2.5 → 4.2.6, `anyhow` 1.0.105, `flate2` 1.1.11,
+  `hickory-resolver` 0.26.4, `jiff` 1.1.1, and `rcgen` 0.14.12 (tests only).
+- Actions (#372): `github/codeql-action` 4.39.3 → 4.39.5,
+  `taiki-e/install-action` 2.90.6 → 2.90.11, `anchore/sbom-action` 0.24.3 →
+  0.24.4.
 
 ## 0.5.2 — 2026-10-31
 
