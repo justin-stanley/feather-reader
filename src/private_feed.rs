@@ -537,6 +537,117 @@ mod tests {
         assert!(crate::vetted::PublicReadState::new(&feed, other).is_err());
     }
 
+    /// **Turning private feeds off forgets only this reader's private rows.**
+    /// A private row another reader still follows stays, with their state; the
+    /// last reader to leave takes it, and its entries, with them. Public
+    /// subscriptions are untouched.
+    #[tokio::test]
+    async fn forgetting_private_feeds_is_per_reader() {
+        let pool = pool().await;
+        let (a, b) = ("did:plc:a", "did:plc:b");
+        let shared = upsert_private_feed(&pool, &keys(), URL).await.unwrap();
+        let public = public_row(&pool, "https://example.com/feed.xml").await;
+        let stand_in = feed(&pool, shared).await.url;
+        for (did, feed_id, private) in [(a, shared, 1), (b, shared, 1), (a, public, 0)] {
+            sqlx::query("INSERT INTO sub_ref (did, feed_id, private) VALUES (?1, ?2, ?3)")
+                .bind(did)
+                .bind(feed_id)
+                .bind(private)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO entries (feed_id, guid, url, fetched_at) \
+             VALUES (?1, 'g1', 'https://private.example/1', '2026-01-01T00:00:00Z')",
+        )
+        .bind(shared)
+        .execute(&pool)
+        .await
+        .unwrap();
+        for did in [a, b] {
+            sqlx::query(
+                "INSERT INTO entry_state (did, entry_id, read, starred, updated_at) \
+                 VALUES (?1, 1, 1, 0, '2026-01-01T00:00:00Z')",
+            )
+            .bind(did)
+            .execute(&pool)
+            .await
+            .unwrap();
+            crate::store::mark_read(&pool, did, 1, true).await.unwrap();
+        }
+        let count = |sql: &'static str, did: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(sql)
+                    .bind(did)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        assert_eq!(
+            crate::store::forget_private_feeds(&pool, a).await.unwrap(),
+            1
+        );
+        assert_eq!(
+            crate::store::count_private_feeds(&pool, a).await.unwrap(),
+            0
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM entry_state WHERE did = ?1", a).await,
+            0
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM read_cursor WHERE did = ?1", a).await,
+            0
+        );
+        // b still follows it: the row, its entry and b's state stay.
+        assert_eq!(
+            count("SELECT count(*) FROM entry_state WHERE did = ?1", b).await,
+            1
+        );
+        assert_eq!(
+            crate::store::get_feed_by_url(&pool, &stand_in)
+                .await
+                .unwrap()
+                .map(|f| f.id),
+            Some(shared)
+        );
+        // a's public subscription is untouched.
+        assert_eq!(
+            count(
+                "SELECT count(*) FROM sub_ref WHERE did = ?1 AND private = 0",
+                a
+            )
+            .await,
+            1
+        );
+
+        assert_eq!(
+            crate::store::forget_private_feeds(&pool, b).await.unwrap(),
+            1
+        );
+        assert_eq!(
+            crate::store::get_feed_by_url(&pool, &stand_in)
+                .await
+                .unwrap(),
+            None
+        );
+        let entries: i64 = sqlx::query_scalar("SELECT count(*) FROM entries")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(entries, 0, "the last reader's leaving takes the entries");
+        assert!(
+            crate::store::get_feed_by_url(&pool, "https://example.com/feed.xml")
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
     /// The derived keys are not the session codec's key: a private URL doesn't
     /// open with the codec every session is sealed with.
     #[test]

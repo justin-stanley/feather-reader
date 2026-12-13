@@ -281,6 +281,10 @@ pub fn router(state: AppState) -> Router {
         .route("/oauth/client-metadata.json", get(oauth_client_metadata))
         .route("/oauth/jwks.json", get(oauth_jwks))
         .route("/account/delete", post(account_delete))
+        .route("/private-feeds/enable", post(private_feeds_enable))
+        .route("/private-feeds/disable", post(private_feeds_disable))
+        .route("/private-feeds/drop", post(private_feeds_drop))
+        .route("/private-feeds/create", post(private_feeds_create))
         .route("/oauth/callback", get(oauth_callback))
         .route("/logout", post(logout))
         .nest_service("/static", ServeDir::new("static"))
@@ -1537,6 +1541,16 @@ struct ManageTemplate {
     /// `add_subscription` refuses every `at://` paste, so the form must not
     /// advertise one.
     standard_site: bool,
+    /// The private-feeds section; hidden unless it has something to offer.
+    private_feeds: PrivateFeedsView,
+}
+
+/// What `/manage` says about private feeds (§3.2). `state` is `""` (the
+/// section is hidden), `"offer"`, `"on"` or `"lingering"` (off, but the grant
+/// is still held). A string for the template, which matches on it.
+struct PrivateFeedsView {
+    state: &'static str,
+    count: i64,
 }
 
 /// The optional one-line adoption fact at the bottom of `/about`
@@ -2969,8 +2983,333 @@ async fn manage(
         folders: folder_views,
         loose_feeds,
         standard_site: state.config.standard_site,
+        private_feeds: private_feeds_view(&state, &did).await,
     };
     Ok(render(&tmpl))
+}
+
+/// Where the `/manage` account flows come back to. The callback recognises
+/// exactly these, so the stored `app_return_to` is an allowlisted name and the
+/// redirect target is built here, never taken from the row.
+const PF_ENABLE_FLOW: &str = "/manage?after=private-feeds-on";
+const PF_DROP_FLOW: &str = "/manage?after=private-feeds-dropped";
+
+/// Whether `app_return_to` names one of the `/manage` account flows. The one
+/// place the allowlist lives: the callback's success and denial paths both ask.
+fn is_account_flow(app_return_to: Option<&str>) -> bool {
+    matches!(app_return_to, Some(PF_ENABLE_FLOW | PF_DROP_FLOW))
+}
+
+/// A redirect to `/manage` with a notice.
+fn manage_flash(msg: &str) -> Response {
+    Redirect::to(&format!("/manage?flash={}", qenc(msg))).into_response()
+}
+
+/// What the private-feeds section shows (§3.2).
+///
+/// - Hidden with the flag off, without an OAuth runtime, or when the PDS's
+///   support is unknown: the opt-in is offered only on the observed answers.
+/// - **"offer"**: no grant, and `listSpaces` says the endpoint is there.
+/// - **"on"**: the grant is held and the personal space exists.
+/// - **"lingering"**: the grant is held but there's no space (turned off, or
+///   its creation failed): offer to finish turning on, or to drop the
+///   permission, and to remove any private rows left behind.
+///
+/// One `listSpaces` per page view while the flag is on.
+async fn private_feeds_view(state: &AppState, did: &str) -> PrivateFeedsView {
+    use crate::oauth::space::{SpaceRef, Support};
+    let hidden = PrivateFeedsView {
+        state: "",
+        count: 0,
+    };
+    let Some(runtime) = state
+        .oauth
+        .as_deref()
+        .filter(|_| state.config.private_feeds)
+    else {
+        return hidden;
+    };
+    let granted = crate::oauth::store::get_session(&state.db, &runtime.codec, did)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| crate::oauth::scope::SpaceGrant::parse(&s.granted_scope, did));
+    if granted.is_none() {
+        return match state.repo().space_support(did).await {
+            Ok(Support::Supported) => PrivateFeedsView {
+                state: "offer",
+                count: 0,
+            },
+            _ => hidden,
+        };
+    }
+    let Ok(personal) = SpaceRef::personal(did) else {
+        return hidden;
+    };
+    match state.repo().space_list(did).await {
+        Ok(spaces) if spaces.contains(&personal) => PrivateFeedsView {
+            state: "on",
+            count: store::count_private_feeds(&state.db, did)
+                .await
+                .unwrap_or(0),
+        },
+        // The count matters here too: private rows whose space is gone must
+        // still be removable.
+        Ok(_) => PrivateFeedsView {
+            state: "lingering",
+            count: store::count_private_feeds(&state.db, did)
+                .await
+                .unwrap_or(0),
+        },
+        // The server no longer honours the grant: offer it again.
+        Err(err) if crate::oauth::space::needs_reauthorization(&err) => PrivateFeedsView {
+            state: "offer",
+            count: 0,
+        },
+        Err(err) => {
+            warn!(%err, %did, "could not list spaces for the private-feeds section");
+            hidden
+        }
+    }
+}
+
+/// Start one of the `/manage` account flows: the PDS's consent screen for
+/// `request`, coming back to `flow`.
+async fn start_account_flow(
+    state: &AppState,
+    headers: &HeaderMap,
+    request: crate::oauth::scope::ScopeRequest,
+    flow: &'static str,
+) -> Response {
+    let Some(user) = current_session(state, headers).await else {
+        return Redirect::to("/login").into_response();
+    };
+    let Some(runtime) = state
+        .oauth
+        .as_deref()
+        .filter(|_| state.config.private_feeds)
+    else {
+        return manage_flash("Private feeds aren't available on this instance.");
+    };
+    match crate::oauth::login::start_for(
+        runtime,
+        &state.http,
+        &state.db,
+        &user.did,
+        crate::store::now_unix(),
+        request,
+        Some(flow),
+    )
+    .await
+    {
+        Ok(started) => oauth_started(state, &started),
+        Err(err) => {
+            warn!(%err, did = %user.did, "could not start an account flow");
+            manage_flash("Couldn't reach your PDS to ask for the permission. Please try again.")
+        }
+    }
+}
+
+/// `POST /private-feeds/enable`: ask the PDS for the private-feeds space.
+async fn private_feeds_enable(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    start_account_flow(
+        &state,
+        &headers,
+        crate::oauth::scope::ScopeRequest::PrivateFeeds,
+        PF_ENABLE_FLOW,
+    )
+    .await
+}
+
+/// `POST /private-feeds/drop`: sign in again with the base scope only, which
+/// drops the space grant (a plain sign-in keeps it).
+async fn private_feeds_drop(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    start_account_flow(
+        &state,
+        &headers,
+        crate::oauth::scope::ScopeRequest::BaseOnly,
+        PF_DROP_FLOW,
+    )
+    .await
+}
+
+/// `POST /private-feeds/create`: finish turning on for an account that holds
+/// the grant but has no space (its creation failed on the callback, or it was
+/// turned off and the permission kept). No consent screen: the grant is
+/// already there, and is checked again here.
+async fn private_feeds_create(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(user) = current_session(&state, &headers).await else {
+        return Redirect::to("/login").into_response();
+    };
+    let Some(runtime) = state
+        .oauth
+        .as_deref()
+        .filter(|_| state.config.private_feeds)
+    else {
+        return manage_flash("Private feeds aren't available on this instance.");
+    };
+    let grant = crate::oauth::store::get_session(&state.db, &runtime.codec, &user.did)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| crate::oauth::scope::SpaceGrant::parse(&s.granted_scope, &user.did));
+    if !grant.is_some_and(|g| g.covers_private_feeds() && g.may_create_space()) {
+        return manage_flash("Turn on private feeds first: the permission isn't held.");
+    }
+    match state.repo().space_create(&user.did).await {
+        Ok(_) => manage_flash("Private feeds are on."),
+        Err(err) => {
+            warn!(%err, did = %user.did, "creating the private space failed");
+            manage_flash("The private space couldn't be created. Please try again.")
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct DisablePrivateFeedsForm {
+    #[serde(default)]
+    confirm: Option<String>,
+}
+
+/// `POST /private-feeds/disable`: delete the private feeds, in order (§3.2):
+/// each record in the space, then the space, then this reader's local private
+/// rows. A failure stops there, so nothing local is forgotten while the space
+/// still holds it, and the next attempt starts over.
+///
+/// Folders aren't listed: v1 writes none into the space, and deleting the
+/// space removes anything another client put there. The records are deleted
+/// one at a time (no `applyWrites` in a space until §5 proves it).
+///
+/// **A space that's already gone** (deleted by another client, or by an
+/// earlier attempt whose answer was lost) skips straight to the local rows:
+/// there is nothing left on the PDS to lose.
+async fn private_feeds_disable(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<DisablePrivateFeedsForm>,
+) -> Response {
+    use crate::lexicon::nsid;
+    let Some(user) = current_session(&state, &headers).await else {
+        return Redirect::to("/login").into_response();
+    };
+    // The kill switch covers this too: with the flag off, nothing here runs.
+    if !state.config.private_feeds || state.oauth.is_none() {
+        return manage_flash("Private feeds aren't available on this instance.");
+    }
+    if form.confirm.as_deref() != Some("yes") {
+        return manage_flash("Nothing was deleted: tick the box to confirm.");
+    }
+    let did = user.did;
+    let Ok(space) = crate::oauth::space::SpaceRef::personal(&did) else {
+        return manage_flash("Nothing was deleted.");
+    };
+    let repo = state.repo();
+    let failed = |err: anyhow::Error, step: &str| {
+        warn!(%err, %did, step, "turning off private feeds failed");
+        manage_flash("Couldn't finish turning off private feeds; nothing local was deleted. Please try again.")
+    };
+    let space_exists = match repo.space_list(&did).await {
+        Ok(spaces) => spaces.contains(&space),
+        Err(err) => return failed(err, "list spaces"),
+    };
+    let collections: &[&str] = if space_exists {
+        &[nsid::SUBSCRIPTION, nsid::READ_STATE, nsid::SAVED]
+    } else {
+        &[]
+    };
+    for &collection in collections {
+        let records = match repo.space_list_records(&did, &space, collection).await {
+            Ok(records) => records,
+            Err(err) => return failed(err, "list"),
+        };
+        for record in records {
+            if let Err(err) = repo
+                .space_delete_record(&did, &space, collection, &record.rkey)
+                .await
+            {
+                return failed(err, "delete record");
+            }
+        }
+    }
+    if space_exists {
+        if let Err(err) = repo.space_delete(&did, &space).await {
+            return failed(err, "delete space");
+        }
+    }
+    match store::forget_private_feeds(&state.db, &did).await {
+        Ok(n) => {
+            info!(%did, removed = n, "private feeds turned off");
+            manage_flash(&format!(
+                "Private feeds are off: {n} private {} deleted.",
+                if n == 1 { "feed" } else { "feeds" }
+            ))
+        }
+        Err(err) => {
+            warn!(%err, %did, "the space is gone but the local private rows weren't forgotten");
+            manage_flash("Private feeds are off on your PDS, but FeatherReader couldn't tidy up. Please try again.")
+        }
+    }
+}
+
+/// The end of a `/manage` account flow, on the callback (§3.2): the redirect
+/// target, or `None` for a plain sign-in.
+///
+/// Either flow first revokes the session the login replaced: its grant is
+/// finished, and once the upsert ran its tokens were otherwise unreachable.
+/// Then the enable flow creates the space, if the grant covers it.
+async fn finish_account_flow(
+    state: &AppState,
+    done: &crate::oauth::login::CompletedLogin,
+) -> Option<String> {
+    let flow = done.app_return_to.as_deref()?;
+    if !is_account_flow(Some(flow)) {
+        warn!(did = %done.did, "a login came back for an account flow this build doesn't know");
+        return None;
+    }
+    let runtime = state.oauth.clone()?;
+    // **In the background**: it can't change the outcome, and discovery plus
+    // revocation can take seconds the browser would spend on this callback,
+    // the new session cookie with it.
+    if let Some(old) = &done.superseded {
+        let (http, db, old, did) = (
+            state.http.clone(),
+            state.db.clone(),
+            old.0.clone(),
+            done.did.clone(),
+        );
+        let runtime = runtime.clone();
+        tokio::spawn(async move {
+            let outcome = crate::oauth::revoke::revoke_superseded(
+                &runtime,
+                &http,
+                &db,
+                &old,
+                crate::store::now_unix(),
+            )
+            .await;
+            info!(%did, ?outcome, "superseded session revoked after an account flow");
+        });
+    }
+    let grant = crate::oauth::scope::SpaceGrant::parse(&done.granted_scope, &done.did);
+    let flash = if flow == PF_ENABLE_FLOW {
+        match grant {
+            Some(g) if g.covers_private_feeds() && g.may_create_space() => {
+                match state.repo().space_create(&done.did).await {
+                    Ok(_) => "Private feeds are on.",
+                    Err(err) => {
+                        warn!(%err, did = %done.did, "the grant came back but the space couldn't be created");
+                        "Your PDS granted the permission, but the private space couldn't be created. Please try again."
+                    }
+                }
+            }
+            _ => "Private feeds weren't enabled: your PDS didn't grant the permission.",
+        }
+    } else if grant.is_none() {
+        "The private-feeds permission is removed."
+    } else {
+        "Your PDS kept the private-feeds permission. Please try again later."
+    };
+    Some(format!("/manage?flash={}", qenc(flash)))
 }
 
 /// Shallow clone helpers so `/manage` can hand the same sidebar to both the rail
@@ -5053,20 +5392,37 @@ async fn oauth_callback(
         )
         .await
         {
-            Ok(done) => crate::atproto::LoginSession {
-                did: done.did,
-                handle: done.handle,
-            },
+            Ok(done) => {
+                let after = finish_account_flow(&state, &done).await;
+                (
+                    crate::atproto::LoginSession {
+                        did: done.did,
+                        handle: done.handle,
+                    },
+                    after,
+                )
+            }
             Err(err) => {
                 // Never echoed to the browser: the message can name the issuer,
                 // the PDS, and why a binding check failed.
                 warn!(%err, "could not complete the OAuth callback");
-                let mut resp = login_error(&state, "Login failed — please try again.");
+                // **A declined account flow goes back where it started.** The
+                // reader is still signed in: the denial came before any token
+                // exchange, so the stored session and the session cookie are
+                // both as they were (§3.2, round d).
+                let declined_flow = crate::oauth::flow::AuthorizationDenied::of(&err)
+                    .is_some_and(|d| is_account_flow(d.app_return_to.as_deref()));
+                let mut resp = if declined_flow {
+                    manage_flash("Nothing changed: the permission wasn't granted.")
+                } else {
+                    login_error(&state, "Login failed — please try again.")
+                };
                 clear_binding_cookie(&mut resp);
                 return resp;
             }
         }
     };
+    let (session, after) = session;
 
     // Bind the verified DID to the invite gate. Returns a response only on the
     // (rare) failure paths; `Ok(())` means the DID now holds beta access.
@@ -5119,7 +5475,7 @@ async fn oauth_callback(
     let cookie = cookie::sign_session(&sid, &state.config.cookie_secret);
     info!(did = %session.did, handle = ?session.handle, "OAuth login OK; session cookie set");
 
-    let mut resp = Redirect::to("/").into_response();
+    let mut resp = Redirect::to(after.as_deref().unwrap_or("/")).into_response();
     set_cookie(&mut resp, &cookie);
     clear_binding_cookie(&mut resp);
     if clear_invite {
@@ -12127,6 +12483,598 @@ mod tests {
         (pds, sent)
     }
 
+    // ── private feeds: opt-in and opt-out (design/SPACES-INTEGRATION.md §3.2) ──
+
+    const PF_DID: &str = "did:plc:ewvi7nxzyoun6zhxrhs64oiz";
+
+    /// The scope bsky.social granted round b, for `did`.
+    fn granted_with_space(did: &str) -> String {
+        format!(
+            "atproto transition:generic space:community.lexicon.rss.library?authority={did}\
+             &collection=community.lexicon.rss.folder&collection=community.lexicon.rss.readState\
+             &collection=community.lexicon.rss.saved&collection=community.lexicon.rss.subscription\
+             &manage=create&manage=delete"
+        )
+    }
+
+    /// Rewrite `did`'s stored session to have been granted `scope`.
+    async fn grant(state: &AppState, did: &str, scope: &str) {
+        let runtime = state.oauth.as_deref().unwrap();
+        let mut s = crate::oauth::store::get_session(&state.db, &runtime.codec, did)
+            .await
+            .unwrap()
+            .unwrap();
+        s.granted_scope = scope.into();
+        crate::oauth::store::put_session(&state.db, &runtime.codec, &s)
+            .await
+            .unwrap();
+    }
+
+    /// A state with private feeds on (or off), a session at `pds` for
+    /// [`PF_DID`].
+    async fn pf_state(pds: &str, on: bool) -> AppState {
+        test_state_on_pds_and(&[PF_DID], pds, |c| {
+            c.private_feeds = on;
+            c.public_url = "https://feather-reader.example".into();
+        })
+        .await
+    }
+
+    async fn manage_page(state: &AppState) -> String {
+        let resp = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/manage")
+                    .header(header::COOKIE, session_cookie(state, PF_DID, None))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    /// A fake PDS answering the space calls `/manage` makes: `listSpaces` with
+    /// `list_spaces`, and an empty public subscription list.
+    async fn spaces_pds(list_spaces: (u16, serde_json::Value)) -> (String, XrpcLog) {
+        spawn_pds(move |call| match call.nsid.as_str() {
+            "com.atproto.space.listSpaces" => list_spaces.clone(),
+            "com.atproto.repo.listRecords" => (200, serde_json::json!({ "records": [] })),
+            other => panic!("unexpected call to {other}"),
+        })
+        .await
+    }
+
+    fn scope_missing() -> (u16, serde_json::Value) {
+        (
+            403,
+            serde_json::json!({ "error": "ScopeMissingError", "message": "Missing required scope" }),
+        )
+    }
+
+    /// **The opt-in is offered only on the observed answer**: a base session's
+    /// 403 `ScopeMissingError` from `listSpaces`, with the flag on.
+    #[tokio::test]
+    async fn the_opt_in_is_offered_only_when_the_pds_supports_spaces() {
+        let (pds, _) = spaces_pds(scope_missing()).await;
+        let page = manage_page(&pf_state(&pds, true).await).await;
+        assert!(page.contains(r#"action="/private-feeds/enable""#), "{page}");
+
+        // Another answer: unknown, nothing offered.
+        let (pds, _) = spaces_pds((404, serde_json::json!({ "error": "XRPCNotSupported" }))).await;
+        let page = manage_page(&pf_state(&pds, true).await).await;
+        assert!(!page.contains("/private-feeds/"), "offered on a 404");
+        assert!(!page.contains("Private feeds</h2>"));
+
+        // Flag off: no section, and the PDS isn't asked.
+        let (pds, log) = spaces_pds(scope_missing()).await;
+        let page = manage_page(&pf_state(&pds, false).await).await;
+        assert!(!page.contains("/private-feeds/"));
+        assert!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .all(|c| c.nsid != "com.atproto.space.listSpaces"),
+            "the flag is off but listSpaces was called"
+        );
+    }
+
+    /// With the grant: "on" while the personal space exists, "lingering"
+    /// (offer to drop the permission) once it doesn't.
+    #[tokio::test]
+    async fn with_the_grant_the_section_shows_on_or_lingering() {
+        let space = format!("at:space/{PF_DID}/community.lexicon.rss.library/self");
+        let (pds, _) =
+            spaces_pds((200, serde_json::json!({ "spaces": [{ "space": space }] }))).await;
+        let state = pf_state(&pds, true).await;
+        grant(&state, PF_DID, &granted_with_space(PF_DID)).await;
+        let page = manage_page(&state).await;
+        assert!(
+            page.contains(r#"action="/private-feeds/disable""#),
+            "{page}"
+        );
+        assert!(page.contains("Private feeds are on"));
+
+        let (pds, _) = spaces_pds((200, serde_json::json!({ "spaces": [] }))).await;
+        let state = pf_state(&pds, true).await;
+        grant(&state, PF_DID, &granted_with_space(PF_DID)).await;
+        let page = manage_page(&state).await;
+        assert!(page.contains(r#"action="/private-feeds/drop""#), "{page}");
+        assert!(page.contains(r#"action="/private-feeds/create""#), "{page}");
+    }
+
+    /// With the flag off the opt-in can't start: no PAR, a notice instead.
+    #[tokio::test]
+    async fn enabling_with_the_flag_off_starts_nothing() {
+        let (pds, log) = spaces_pds(scope_missing()).await;
+        let state = pf_state(&pds, false).await;
+        let resp = post_form(&state, PF_DID, "/private-feeds/enable", String::new()).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let to = resp.headers()[header::LOCATION].to_str().unwrap();
+        assert!(to.starts_with("/manage?flash="), "{to}");
+        assert!(log.lock().unwrap().is_empty());
+    }
+
+    /// The callback for `flow`, declined by the right server: the pending row
+    /// is stored as `start_for` would have, then `/oauth/callback` is driven
+    /// with `error=access_denied` and the matching `iss`.
+    async fn declined_callback(state: &AppState, flow: Option<&str>, iss: &str) -> Response {
+        let runtime = state.oauth.as_deref().unwrap();
+        let binding = crate::oauth::flow::new_binding_token();
+        crate::oauth::store::put_pending(
+            &state.db,
+            &runtime.codec,
+            &crate::oauth::store::PendingAuth {
+                state: "pf-state".into(),
+                browser_binding_hash: crate::oauth::flow::binding_hash(&binding),
+                pkce_verifier: "verifier".into(),
+                dpop_key_jwk: crate::oauth::keys::SigningKey::generate("k")
+                    .to_jwk_json()
+                    .unwrap(),
+                issuer: "https://auth.invalid".into(),
+                pds_url: "https://pds.invalid".into(),
+                did: PF_DID.into(),
+                auth_method: "private_key_jwt".into(),
+                auth_kid: None,
+                redirect_uri: "https://feather-reader.example/oauth/callback".into(),
+                requested_scope: "atproto transition:generic".into(),
+                request_uri: "urn:x".into(),
+                app_return_to: flow.map(str::to_owned),
+                expires_at: crate::store::now_unix() + 600,
+            },
+        )
+        .await
+        .unwrap();
+        let cookies = format!(
+            "{}; {}",
+            session_cookie(state, PF_DID, None),
+            cookie::sign_value(
+                OAUTH_BINDING_COOKIE,
+                &binding,
+                &state.config.cookie_secret,
+                600
+            )
+            .split(';')
+            .next()
+            .unwrap()
+        );
+        router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/oauth/callback?state=pf-state&iss={}&error=access_denied",
+                        qenc(iss)
+                    ))
+                    .header(header::COOKIE, cookies)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// **A declined opt-in returns to `/manage`, still signed in, with the
+    /// session as it was** (round d: the consent screen can only deny it all).
+    #[tokio::test]
+    async fn a_declined_opt_in_lands_on_manage_with_the_session_kept() {
+        let (pds, _) = spaces_pds(scope_missing()).await;
+        let state = pf_state(&pds, true).await;
+        let runtime = state.oauth.as_deref().unwrap();
+        let before = crate::oauth::store::get_session(&state.db, &runtime.codec, PF_DID)
+            .await
+            .unwrap();
+
+        let resp = declined_callback(&state, Some(PF_ENABLE_FLOW), "https://auth.invalid").await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let to = resp.headers()[header::LOCATION].to_str().unwrap();
+        assert!(to.starts_with("/manage?flash="), "{to}");
+        let after = crate::oauth::store::get_session(&state.db, &runtime.codec, PF_DID)
+            .await
+            .unwrap();
+        assert_eq!(
+            before, after,
+            "the declined flow touched the stored session"
+        );
+
+        // A plain sign-in declined, or a denial from the wrong server, is the
+        // login error as before.
+        for (flow, iss) in [
+            (None, "https://auth.invalid"),
+            (Some(PF_ENABLE_FLOW), "https://another.invalid"),
+        ] {
+            let resp = declined_callback(&state, flow, iss).await;
+            assert_ne!(resp.status(), StatusCode::SEE_OTHER, "{flow:?} {iss}");
+        }
+    }
+
+    /// A fake PDS holding a personal space with one subscription and one
+    /// read-state record; every call is logged in order.
+    async fn space_with_records() -> (String, XrpcLog) {
+        spawn_pds(|call| match call.nsid.as_str() {
+            "com.atproto.space.listRecords" => {
+                let collection = call.query.get("collection").cloned().unwrap_or_default();
+                let records = match collection.as_str() {
+                    "community.lexicon.rss.subscription" => serde_json::json!([
+                        { "collection": collection, "rkey": "sub1", "cid": "b", "value": { "$type": collection } }
+                    ]),
+                    "community.lexicon.rss.readState" => serde_json::json!([
+                        { "collection": collection, "rkey": "rs1", "cid": "b", "value": { "$type": collection } }
+                    ]),
+                    _ => serde_json::json!([]),
+                };
+                (200, serde_json::json!({ "records": records }))
+            }
+            "com.atproto.space.deleteRecord" | "com.atproto.space.deleteSpace" => {
+                (200, serde_json::json!({}))
+            }
+            "com.atproto.space.listSpaces" => (200, personal_space_listing()),
+            "com.atproto.repo.listRecords" => (200, serde_json::json!({ "records": [] })),
+            other => panic!("unexpected call to {other}"),
+        })
+        .await
+    }
+
+    fn personal_space_listing() -> serde_json::Value {
+        serde_json::json!({
+            "spaces": [{ "space": format!("at:space/{PF_DID}/community.lexicon.rss.library/self") }]
+        })
+    }
+
+    /// Store one private subscription for [`PF_DID`]; returns its feed id.
+    async fn private_sub(state: &AppState) -> i64 {
+        let keys = crate::private_feed::PrivateUrlKeys::new(&"a".repeat(43)).unwrap();
+        let private = crate::private_feed::upsert_private_feed(
+            &state.db,
+            &keys,
+            "https://private.example/feed.xml?token=s3cr3t-0123456789",
+        )
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO sub_ref (did, feed_id, private) VALUES (?1, ?2, 1)")
+            .bind(PF_DID)
+            .bind(private)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        private
+    }
+
+    /// **A space that's already gone** skips the PDS and forgets the local
+    /// rows: nothing on the PDS is left to lose.
+    #[tokio::test]
+    async fn turning_off_with_the_space_gone_forgets_the_local_rows() {
+        let (pds, log) = spawn_pds(|call| match call.nsid.as_str() {
+            "com.atproto.space.listSpaces" => (200, serde_json::json!({ "spaces": [] })),
+            "com.atproto.repo.listRecords" => (200, serde_json::json!({ "records": [] })),
+            other => panic!("unexpected call to {other}"),
+        })
+        .await;
+        let state = pf_state(&pds, true).await;
+        private_sub(&state).await;
+        post_form(
+            &state,
+            PF_DID,
+            "/private-feeds/disable",
+            "confirm=yes".into(),
+        )
+        .await;
+        assert_eq!(
+            store::count_private_feeds(&state.db, PF_DID).await.unwrap(),
+            0
+        );
+        assert!(log
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|c| c.nsid == "com.atproto.space.listSpaces"));
+    }
+
+    /// **The kill switch covers turning off too**: with the flag off a POST
+    /// does nothing.
+    #[tokio::test]
+    async fn turning_off_with_the_flag_off_does_nothing() {
+        let (pds, log) = space_with_records().await;
+        let state = pf_state(&pds, false).await;
+        private_sub(&state).await;
+        post_form(
+            &state,
+            PF_DID,
+            "/private-feeds/disable",
+            "confirm=yes".into(),
+        )
+        .await;
+        assert!(log.lock().unwrap().is_empty());
+        assert_eq!(
+            store::count_private_feeds(&state.db, PF_DID).await.unwrap(),
+            1
+        );
+    }
+
+    /// **Finishing turning on** creates the space with the grant held, and
+    /// refuses without it.
+    #[tokio::test]
+    async fn finishing_turning_on_creates_the_space_only_with_the_grant() {
+        for (granted, expect_create) in [
+            (granted_with_space(PF_DID), 1),
+            ("atproto transition:generic".to_string(), 0),
+        ] {
+            let (pds, log) = spawn_pds(|call| match call.nsid.as_str() {
+                "com.atproto.space.createSpace" => (
+                    200,
+                    serde_json::json!({
+                        "space": format!("at:space/{PF_DID}/community.lexicon.rss.library/self")
+                    }),
+                ),
+                other => panic!("unexpected call to {other}"),
+            })
+            .await;
+            let state = pf_state(&pds, true).await;
+            grant(&state, PF_DID, &granted).await;
+            let resp = post_form(&state, PF_DID, "/private-feeds/create", String::new()).await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+            let creates = log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.nsid == "com.atproto.space.createSpace")
+                .count();
+            assert_eq!(creates, expect_create, "granted {granted}");
+        }
+    }
+
+    /// **Turning off deletes the records, then the space, then the local
+    /// private rows**, and touches nothing public.
+    #[tokio::test]
+    async fn turning_off_deletes_records_then_the_space_then_local_rows() {
+        let (pds, log) = space_with_records().await;
+        let state = pf_state(&pds, true).await;
+        grant(&state, PF_DID, &granted_with_space(PF_DID)).await;
+        let keys = crate::private_feed::PrivateUrlKeys::new(&"a".repeat(43)).unwrap();
+        let private = crate::private_feed::upsert_private_feed(
+            &state.db,
+            &keys,
+            "https://private.example/feed.xml?token=s3cr3t-0123456789",
+        )
+        .await
+        .unwrap();
+        let public = store::upsert_feed(
+            &state.db,
+            &store::NewFeed::new(store::FeedUrl::from("https://example.com/feed.xml")),
+        )
+        .await
+        .unwrap();
+        for (feed_id, is_private) in [(private, 1), (public, 0)] {
+            sqlx::query("INSERT INTO sub_ref (did, feed_id, private) VALUES (?1, ?2, ?3)")
+                .bind(PF_DID)
+                .bind(feed_id)
+                .bind(is_private)
+                .execute(&state.db)
+                .await
+                .unwrap();
+        }
+
+        // Unconfirmed: nothing at all.
+        let resp = post_form(&state, PF_DID, "/private-feeds/disable", String::new()).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert!(log.lock().unwrap().is_empty());
+        assert_eq!(
+            store::count_private_feeds(&state.db, PF_DID).await.unwrap(),
+            1
+        );
+
+        let resp = post_form(
+            &state,
+            PF_DID,
+            "/private-feeds/disable",
+            "confirm=yes".into(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let calls: Vec<String> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.nsid.starts_with("com.atproto.space."))
+            .map(|c| c.nsid.clone())
+            .collect();
+        let deletes: Vec<&String> = calls
+            .iter()
+            .filter(|n| n.ends_with("deleteRecord"))
+            .collect();
+        assert_eq!(deletes.len(), 2, "{calls:?}");
+        assert_eq!(
+            calls.last().map(String::as_str),
+            Some("com.atproto.space.deleteSpace"),
+            "the space goes last: {calls:?}"
+        );
+        assert!(
+            calls.iter().position(|n| n.ends_with("deleteSpace"))
+                > calls.iter().rposition(|n| n.ends_with("deleteRecord")),
+            "{calls:?}"
+        );
+        assert_eq!(
+            store::count_private_feeds(&state.db, PF_DID).await.unwrap(),
+            0
+        );
+        let remaining: Vec<i64> = sqlx::query_scalar("SELECT id FROM feeds ORDER BY id")
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(
+            remaining,
+            vec![public],
+            "the private row no one follows is gone"
+        );
+        let public_sub: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM sub_ref WHERE did = ?1 AND feed_id = ?2")
+                .bind(PF_DID)
+                .bind(public)
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        assert_eq!(public_sub, 1, "the public subscription is untouched");
+    }
+
+    /// **A failure partway keeps everything local**: the space still holds
+    /// the feeds, so forgetting them here would lose them.
+    #[tokio::test]
+    async fn a_failed_space_delete_keeps_the_local_rows() {
+        let (pds, _) = spawn_pds(|call| match call.nsid.as_str() {
+            "com.atproto.space.listRecords" => (200, serde_json::json!({ "records": [] })),
+            "com.atproto.space.deleteSpace" => {
+                (500, serde_json::json!({ "error": "InternalServerError" }))
+            }
+            "com.atproto.space.listSpaces" => (200, personal_space_listing()),
+            "com.atproto.repo.listRecords" => (200, serde_json::json!({ "records": [] })),
+            other => panic!("unexpected call to {other}"),
+        })
+        .await;
+        let state = pf_state(&pds, true).await;
+        let keys = crate::private_feed::PrivateUrlKeys::new(&"a".repeat(43)).unwrap();
+        let private = crate::private_feed::upsert_private_feed(
+            &state.db,
+            &keys,
+            "https://private.example/feed.xml?token=s3cr3t-0123456789",
+        )
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO sub_ref (did, feed_id, private) VALUES (?1, ?2, 1)")
+            .bind(PF_DID)
+            .bind(private)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        post_form(
+            &state,
+            PF_DID,
+            "/private-feeds/disable",
+            "confirm=yes".into(),
+        )
+        .await;
+        assert_eq!(
+            store::count_private_feeds(&state.db, PF_DID).await.unwrap(),
+            1
+        );
+    }
+
+    /// The end of the enable flow: the space is created when the grant
+    /// covers it, and not otherwise.
+    #[tokio::test]
+    async fn the_enable_flow_creates_the_space_only_with_the_grant() {
+        let created = format!("at:space/{PF_DID}/community.lexicon.rss.library/self");
+        for (granted, expect_create) in [
+            (granted_with_space(PF_DID), true),
+            ("atproto transition:generic".to_string(), false),
+        ] {
+            let space = created.clone();
+            let (pds, log) = spawn_pds(move |call| match call.nsid.as_str() {
+                "com.atproto.space.createSpace" => (200, serde_json::json!({ "space": space })),
+                other => panic!("unexpected call to {other}"),
+            })
+            .await;
+            let state = pf_state(&pds, true).await;
+            grant(&state, PF_DID, &granted).await;
+            let done = crate::oauth::login::CompletedLogin {
+                did: PF_DID.into(),
+                handle: None,
+                app_return_to: Some(PF_ENABLE_FLOW.into()),
+                granted_scope: granted.clone(),
+                superseded: None,
+            };
+            let to = finish_account_flow(&state, &done)
+                .await
+                .expect("an account flow");
+            assert!(to.starts_with("/manage?flash="), "{to}");
+            let creates = log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.nsid == "com.atproto.space.createSpace")
+                .count();
+            assert_eq!(creates, usize::from(expect_create), "granted {granted}");
+        }
+        // A plain sign-in, or a flow this build doesn't know, is no account flow.
+        let (pds, _) = spaces_pds(scope_missing()).await;
+        let state = pf_state(&pds, true).await;
+        for app_return_to in [None, Some("/somewhere-else".to_string())] {
+            let done = crate::oauth::login::CompletedLogin {
+                did: PF_DID.into(),
+                handle: None,
+                app_return_to,
+                granted_scope: granted_with_space(PF_DID),
+                superseded: None,
+            };
+            assert_eq!(finish_account_flow(&state, &done).await, None);
+        }
+    }
+
+    /// **The superseded session is revoked at its own issuer**, and the new
+    /// session row is left alone.
+    #[tokio::test]
+    async fn the_superseded_session_is_revoked_and_the_new_one_kept() {
+        let (pds, issuer, log) = spawn_revoking_pds().await;
+        let state = pf_state(&pds, true).await;
+        let runtime = state.oauth.as_deref().unwrap();
+        let mut old = crate::oauth::store::get_session(&state.db, &runtime.codec, PF_DID)
+            .await
+            .unwrap()
+            .unwrap();
+        old.issuer = issuer.clone();
+        old.refresh_token = "rt-old-grant".into();
+        let now_row = crate::oauth::store::get_session(&state.db, &runtime.codec, PF_DID)
+            .await
+            .unwrap();
+
+        let outcome = crate::oauth::revoke::revoke_superseded(
+            runtime,
+            &state.http,
+            &state.db,
+            &old,
+            crate::store::now_unix(),
+        )
+        .await;
+        assert_eq!(outcome, crate::oauth::revoke::Revocation::Revoked);
+        // The fake records request lines only, so the body (which token) isn't
+        // visible here; `revoke_tokens`' own tests pin that the refresh token
+        // is what is presented.
+        let sent = log.lock().unwrap().clone();
+        assert!(
+            sent.iter().any(|r| r.starts_with("POST /revoke")),
+            "{sent:?}"
+        );
+        assert_eq!(
+            crate::oauth::store::get_session(&state.db, &runtime.codec, PF_DID)
+                .await
+                .unwrap(),
+            now_row,
+            "revoking the old grant must not touch the stored session"
+        );
+    }
+
     // ── #290: `saved.entryId` follows the item-id rule ───────────────────────
 
     const STAR_DID: &str = "did:plc:starrer290";
@@ -15366,6 +16314,10 @@ mod tests {
             }],
             loose_feeds: vec![loose],
             standard_site: false,
+            private_feeds: PrivateFeedsView {
+                state: "",
+                count: 0,
+            },
         };
         let html = tmpl.render().unwrap();
 

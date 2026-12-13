@@ -323,8 +323,46 @@ pub async fn complete_callback(
         );
     }
 
-    let code = verify_callback(params, &pending.issuer)?;
+    let code = match verify_callback(params, &pending.issuer) {
+        Ok(code) => code,
+        // **Only a denial from the RIGHT server says where to go back to.**
+        // `verify_callback` checks `iss` before it reports any error (RFC 9207
+        // §2.4), so an error that got this far with a matching `iss` came from
+        // the server this flow was pushed to; anything else is just refused.
+        Err(err) if params.error.is_some() && params.iss.as_deref() == Some(&pending.issuer) => {
+            return Err(err.context(AuthorizationDenied {
+                app_return_to: pending.app_return_to.clone(),
+            }));
+        }
+        Err(err) => return Err(err),
+    };
     Ok((pending, code))
+}
+
+/// The authorization server answered this flow with an error (the user
+/// declined, most often), and the browser binding and `iss` both checked out.
+///
+/// Carries the flow's `app_return_to`, so an opt-in that was declined can go
+/// back to where it started instead of to the sign-in page: the pending row is
+/// consumed by then, and this is the only copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizationDenied {
+    pub app_return_to: Option<String>,
+}
+
+impl std::fmt::Display for AuthorizationDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the authorization request was not granted")
+    }
+}
+
+impl AuthorizationDenied {
+    /// The denial in `err`'s chain, if that is what it was.
+    pub fn of(err: &anyhow::Error) -> Option<&Self> {
+        // `downcast_ref` finds a context value at any depth; the chain's
+        // `&dyn Error`s would not expose it.
+        err.downcast_ref::<Self>()
+    }
 }
 
 #[cfg(test)]

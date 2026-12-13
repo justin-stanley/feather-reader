@@ -307,6 +307,33 @@ pub async fn sign_out_discovering(
     .await
 }
 
+/// **Revoke a session a login has just replaced** (`design/SPACES-INTEGRATION.md`
+/// §3.2): its tokens, at its own issuer's revocation endpoint. The stored row
+/// already holds the new session, so this never reads or touches the store;
+/// it only tells the server the old grant is finished.
+///
+/// Bounded like a sign-out (discovery plus the revocation), and never an
+/// error: the caller's flow has already succeeded, and an unrevoked old grant
+/// still expires on its own.
+pub async fn revoke_superseded(
+    runtime: &super::runtime::OauthRuntime,
+    http: &reqwest::Client,
+    pool: &sqlx::SqlitePool,
+    session: &OAuthSession,
+    now: i64,
+) -> Revocation {
+    let cache = EndpointCache::default();
+    match tokio::time::timeout(
+        2 * REVOKE_DEADLINE,
+        revoke_at_own_issuer(runtime, http, pool, &cache, session, now),
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(_) => Revocation::Failed("revoking the superseded session timed out".into()),
+    }
+}
+
 /// The revocation endpoint last discovered, and the `(aud, issuer)` it was
 /// discovered FOR. A token is only ever presented to the endpoint of its own
 /// pair.
