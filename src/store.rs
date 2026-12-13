@@ -1690,6 +1690,21 @@ pub async fn subscribed_feed_ids(pool: &SqlitePool, did: &str) -> Result<Vec<i64
     Ok(ids)
 }
 
+/// [`subscribed_feed_ids`] from one source only: `did`'s private or public
+/// `sub_ref` rows. The shrink check compares within a source (§3.6).
+pub async fn subscribed_feed_ids_of(
+    pool: &SqlitePool,
+    did: &str,
+    private: bool,
+) -> Result<Vec<i64>> {
+    sqlx::query_scalar("SELECT feed_id FROM sub_ref WHERE did = ?1 AND private = ?2")
+        .bind(did)
+        .bind(private)
+        .fetch_all(pool)
+        .await
+        .with_context(|| format!("subscribed_feed_ids_of failed for {did}"))
+}
+
 /// The number of feeds a `did` currently subscribes to (its `sub_ref` rows).
 /// Backs the per-DID subscription cap enforced at the add/import paths.
 pub async fn count_subscriptions_for_did(pool: &SqlitePool, did: &str) -> Result<i64> {
@@ -3266,24 +3281,49 @@ fn filter_id_set_to_live(raw: &str, live: &std::collections::HashSet<i64>) -> St
     serde_json::to_string(&as_strings).unwrap_or_else(|_| "[]".to_string())
 }
 
-/// Replace the per-DID subscription projection (`sub_ref`) for `did` with
-/// exactly `feed_ids`, in one transaction.
+/// Replace `did`'s PUBLIC subscription projection (`sub_ref` rows with
+/// `private = 0`) with exactly `feed_ids`, in one transaction.
 ///
 /// Called from the web layer's subscription-resolve/sync path so `sub_ref`
 /// always mirrors the caller's *current* PDS subscription set. This is the
 /// authority every scoped read/mutation checks against — a feed the caller no
 /// longer subscribes to drops out of their read surface immediately.
+///
+/// **Per source** (§3.6): the public listing replaces only the public rows, so
+/// a space that couldn't be read leaves the private ones as they were. See
+/// [`replace_private_sub_refs`].
 pub async fn replace_sub_refs(pool: &SqlitePool, did: &str, feed_ids: &[i64]) -> Result<()> {
+    replace_sub_refs_of(pool, did, false, feed_ids).await
+}
+
+/// [`replace_sub_refs`] for the private source: `did`'s `private = 1` rows,
+/// from the space listing.
+pub async fn replace_private_sub_refs(
+    pool: &SqlitePool,
+    did: &str,
+    feed_ids: &[i64],
+) -> Result<()> {
+    replace_sub_refs_of(pool, did, true, feed_ids).await
+}
+
+async fn replace_sub_refs_of(
+    pool: &SqlitePool,
+    did: &str,
+    private: bool,
+    feed_ids: &[i64],
+) -> Result<()> {
     let mut tx = pool.begin().await.context("begin replace_sub_refs tx")?;
-    sqlx::query("DELETE FROM sub_ref WHERE did = ?1")
+    sqlx::query("DELETE FROM sub_ref WHERE did = ?1 AND private = ?2")
         .bind(did)
+        .bind(private)
         .execute(&mut *tx)
         .await
         .with_context(|| format!("clear sub_ref for {did}"))?;
     for &feed_id in feed_ids {
-        sqlx::query("INSERT OR IGNORE INTO sub_ref (did, feed_id) VALUES (?1, ?2)")
+        sqlx::query("INSERT OR IGNORE INTO sub_ref (did, feed_id, private) VALUES (?1, ?2, ?3)")
             .bind(did)
             .bind(feed_id)
+            .bind(private)
             .execute(&mut *tx)
             .await
             .with_context(|| format!("insert sub_ref {did}/{feed_id}"))?;
