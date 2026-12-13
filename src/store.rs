@@ -5293,6 +5293,73 @@ impl PurgeCounts {
 /// the grantee's seat valid while removing the departed DID's back-reference.
 pub const REDACTED_DID: &str = "__redacted__";
 
+/// How many feeds `did` subscribes to privately.
+pub async fn count_private_feeds(pool: &SqlitePool, did: &str) -> Result<i64> {
+    sqlx::query_scalar("SELECT count(*) FROM sub_ref WHERE did = ?1 AND private = 1")
+        .bind(did)
+        .fetch_one(pool)
+        .await
+        .context("counting private feeds")
+}
+
+/// **Forget `did`'s private feeds locally** (the last step of turning them
+/// off, §3.2): their read and entry state, the private `sub_ref` rows, and
+/// those of THEIR private `feeds` rows no one else follows (whose entries go
+/// with them). Public subscriptions, and private rows another reader still
+/// follows, are untouched. One transaction. Returns how many subscriptions
+/// were removed.
+///
+/// The sweep is limited to the rows `did` just left: a private row with no
+/// `sub_ref` at all may be another reader's subscribe in progress.
+pub async fn forget_private_feeds(pool: &SqlitePool, did: &str) -> Result<u64> {
+    let mut tx = pool
+        .begin()
+        .await
+        .context("begin forget_private_feeds tx")?;
+    let left: Vec<i64> =
+        sqlx::query_scalar("SELECT feed_id FROM sub_ref WHERE did = ?1 AND private = 1")
+            .bind(did)
+            .fetch_all(&mut *tx)
+            .await
+            .context("listing private subscriptions")?;
+    sqlx::query(
+        "DELETE FROM entry_state WHERE did = ?1 AND entry_id IN \
+         (SELECT e.id FROM entries e JOIN sub_ref s ON s.feed_id = e.feed_id \
+          WHERE s.did = ?1 AND s.private = 1)",
+    )
+    .bind(did)
+    .execute(&mut *tx)
+    .await
+    .context("forgetting private entry state")?;
+    sqlx::query(
+        "DELETE FROM read_cursor WHERE did = ?1 AND feed_url IN \
+         (SELECT f.url FROM feeds f JOIN sub_ref s ON s.feed_id = f.id \
+          WHERE s.did = ?1 AND s.private = 1)",
+    )
+    .bind(did)
+    .execute(&mut *tx)
+    .await
+    .context("forgetting private read cursors")?;
+    let removed = sqlx::query("DELETE FROM sub_ref WHERE did = ?1 AND private = 1")
+        .bind(did)
+        .execute(&mut *tx)
+        .await
+        .context("forgetting private subscriptions")?
+        .rows_affected();
+    for feed_id in left {
+        sqlx::query(
+            "DELETE FROM feeds WHERE id = ?1 AND private = 1 \
+             AND NOT EXISTS (SELECT 1 FROM sub_ref WHERE sub_ref.feed_id = feeds.id)",
+        )
+        .bind(feed_id)
+        .execute(&mut *tx)
+        .await
+        .context("dropping a private feed row no one follows")?;
+    }
+    tx.commit().await.context("commit forget_private_feeds")?;
+    Ok(removed)
+}
+
 /// Delete **all** local rows owned by `did` in a single transaction: the
 /// per-DID read/star state (`entry_state`), per-feed read cursors
 /// (`read_cursor`), the subscription projection (`sub_ref`), the closed-beta
