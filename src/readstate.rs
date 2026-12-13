@@ -15,6 +15,7 @@ use tracing::{info, warn};
 use crate::atproto::AtProtoError;
 use crate::lexicon::ReadState;
 use crate::store::{self, ReadCursor};
+use crate::vetted::{PublicFeedRef, PublicReadState};
 use crate::AppState;
 
 /// Flush a single DID's dirty cursors in one batched `applyWrites`, then clear
@@ -75,6 +76,17 @@ pub async fn flush_did(state: &AppState, did: &str) -> anyhow::Result<()> {
     // duplicate writes to the same key). Deterministic order for stable batches.
     let mut batch: Batch = BTreeMap::new();
     for mut cursor in cursors {
+        // **Only a feed this reader doesn't hold privately goes into a public
+        // record** (§3.4). A private one stays dirty; its read state goes to
+        // the space, which is not this flusher's to write.
+        let feed = match PublicFeedRef::of(&state.db, did, &cursor.feed_url).await {
+            Ok(Some(feed)) => feed,
+            Ok(None) => continue,
+            Err(err) => {
+                warn!(%did, feed = %crate::feed::LoggedUrl(&cursor.feed_url), %err, "read-state flusher: could not tell whether a feed is private; skipping it this round");
+                continue;
+            }
+        };
         let rkey = read_state_rkey(&cursor.feed_url);
         let mut theirs = None;
         if let Some(remote) = &remote {
@@ -117,6 +129,13 @@ pub async fn flush_did(state: &AppState, did: &str) -> anyhow::Result<()> {
                 // Without the GUIDs there is nothing correct to write; the
                 // cursor stays dirty and goes again next round.
                 warn!(%did, feed = %cursor.feed_url, %err, "read-state flusher: could not map entry ids to GUIDs; skipping this feed this round");
+                continue;
+            }
+        };
+        let record = match PublicReadState::new(&feed, record) {
+            Ok(record) => record,
+            Err(err) => {
+                warn!(%did, feed = %crate::feed::LoggedUrl(&cursor.feed_url), %err, "read-state flusher: a record for the wrong feed; skipping it this round");
                 continue;
             }
         };
@@ -683,7 +702,7 @@ async fn settle_landed(state: &AppState, did: &str, batch: &mut Batch, err: &any
 }
 
 /// One flush's cursors, by rkey: the record to write and the row it came from.
-type Batch = BTreeMap<String, (ReadState, ReadCursor)>;
+type Batch = BTreeMap<String, (PublicReadState, ReadCursor)>;
 
 /// The `(rkey, record, pds_created)` ops for a batch.
 ///
@@ -691,7 +710,7 @@ type Batch = BTreeMap<String, (ReadState, ReadCursor)>;
 /// cursor becomes an applyWrites#create (not an #update, which would error and,
 /// since applyWrites is atomic-per-repo, drop the whole DID batch on a feed's
 /// first flush). All create + update ops ride ONE batch.
-fn batch_ops(batch: &Batch) -> Vec<(String, ReadState, bool)> {
+fn batch_ops(batch: &Batch) -> Vec<(String, PublicReadState, bool)> {
     batch
         .iter()
         .map(|(rkey, (record, cursor))| (rkey.clone(), record.clone(), cursor.pds_created))
@@ -1932,6 +1951,40 @@ pub(crate) mod tests {
             assert_eq!(f.list_walks, 3, "{backend:?}: a healthy flush reconciled");
             assert_eq!(f.apply_calls, 3, "{backend:?}");
         }
+    }
+
+    /// **A privately-held feed's read state never reaches the public repo**
+    /// (§3.4). Its cursor stays dirty for the space; the public feed beside it
+    /// flushes as before.
+    #[tokio::test]
+    async fn a_private_subscriptions_cursor_is_not_flushed_publicly() {
+        let fake = Arc::new(Mutex::new(FakeRepo::default()));
+        let state = state_on(Backend::Rust, &fake).await;
+        mark_read(&state, 1, "public-1").await;
+        mark_read(&state, 2, "private-1").await;
+        sqlx::query(
+            "UPDATE sub_ref SET private = 1 WHERE did = ?1 \
+             AND feed_id = (SELECT id FROM feeds WHERE url = ?2)",
+        )
+        .bind(DID)
+        .bind(feed(2))
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+        flush_did(&state, DID).await.expect("flush");
+
+        let records = fake.lock().unwrap().records.clone();
+        assert!(records.contains_key(&read_state_rkey(&feed(1))));
+        assert!(!records.contains_key(&read_state_rkey(&feed(2))));
+        let written = serde_json::to_string(&records).unwrap();
+        assert!(!written.contains(&feed(2)), "{written}");
+        assert!(!written.contains("private-1"), "{written}");
+        assert!(!cursor(&state, 1).await.dirty);
+        assert!(
+            cursor(&state, 2).await.dirty,
+            "the private cursor waits for the space"
+        );
     }
 
     /// **(2) A fresh or restored database against a repo that already holds

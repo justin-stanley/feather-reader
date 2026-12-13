@@ -275,6 +275,103 @@ impl Default for FeedUrl {
     }
 }
 
+/// **A feed whose state may go into one reader's PUBLIC records**
+/// (`design/SPACES-INTEGRATION.md` §3.4).
+///
+/// Read state and saved entries follow where the reader's subscription lives,
+/// and a private subscription's state must never reach the public repo, even
+/// by a branching mistake. So the public writers ([`crate::repo::Repo::flush_read_states`],
+/// [`crate::repo::Repo::add_saved`]) take this, and the one way to get one is
+/// [`PublicFeedRef::of`], which asks the database.
+///
+/// It refuses a stand-in URL, a private `feeds` row, and a feed this reader
+/// subscribes to privately (`sub_ref.private`). A feed with no `sub_ref` for
+/// the reader (unsubscribed, cursor still dirty) is public, as it was before
+/// private rows existed: nothing about it is private.
+///
+/// ```compile_fail,E0423
+/// use feather_reader::vetted::PublicFeedRef;
+///
+/// let feed = PublicFeedRef("https://example.com/feed.xml".to_string());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicFeedRef(String);
+
+impl PublicFeedRef {
+    /// `feed_url` as a public feed for `did`, or `None` if `did` holds it
+    /// privately or the row is private.
+    pub async fn of(pool: &sqlx::SqlitePool, did: &str, feed_url: &str) -> Result<Option<Self>> {
+        if crate::private_feed::is_stand_in(feed_url) {
+            return Ok(None);
+        }
+        let held_privately: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM feeds f \
+             LEFT JOIN sub_ref s ON s.feed_id = f.id AND s.did = ?1 \
+             WHERE f.url = ?2 AND (f.private = 1 OR s.private = 1))",
+        )
+        .bind(did)
+        .bind(feed_url)
+        .fetch_one(pool)
+        .await?;
+        Ok((!held_privately).then(|| Self(feed_url.to_owned())))
+    }
+
+    /// [`Self::of`] by `feeds.id`; `None` for no such row too.
+    pub async fn of_feed_id(
+        pool: &sqlx::SqlitePool,
+        did: &str,
+        feed_id: i64,
+    ) -> Result<Option<Self>> {
+        let url: Option<String> = sqlx::query_scalar("SELECT url FROM feeds WHERE id = ?1")
+            .bind(feed_id)
+            .fetch_optional(pool)
+            .await?;
+        match url {
+            Some(url) => Self::of(pool, did, &url).await,
+            None => Ok(None),
+        }
+    }
+
+    pub fn url(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A [`ReadState`] for a [`PublicFeedRef`]: the only read state the public
+/// flusher writes.
+///
+/// ```compile_fail,E0423
+/// use feather_reader::lexicon::ReadState;
+/// use feather_reader::vetted::PublicReadState;
+///
+/// let record = ReadState::new("https://example.com/feed.xml", None, "2026-01-01T00:00:00Z");
+/// let public = PublicReadState(record);
+/// ```
+#[derive(Debug, Clone)]
+pub struct PublicReadState(ReadState);
+
+impl PublicReadState {
+    /// `record`, if it is for `feed`.
+    pub fn new(feed: &PublicFeedRef, record: ReadState) -> Result<Self> {
+        if record.feed_url != feed.url() {
+            bail!("a read-state record for another feed than the one vouched for");
+        }
+        Ok(Self(record))
+    }
+
+    pub fn record(&self) -> &ReadState {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for PublicReadState {
+    type Target = ReadState;
+
+    fn deref(&self) -> &ReadState {
+        &self.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

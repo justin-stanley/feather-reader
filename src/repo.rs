@@ -415,7 +415,19 @@ impl Repo<'_> {
     /// The only caller already treats a failed PDS write as recoverable: it logs
     /// and keeps the entry starred locally, so the reader loses nothing but the
     /// hostile record.
-    pub async fn add_saved(&self, did: &str, saved: &Saved) -> Result<String> {
+    ///
+    /// **Only for a public feed** (`feed`, see [`crate::vetted::PublicFeedRef`]):
+    /// a saved entry of a feed the reader holds privately must not land in
+    /// the public repo, and `saved.feed_url` must be that feed.
+    pub async fn add_saved(
+        &self,
+        did: &str,
+        feed: &crate::vetted::PublicFeedRef,
+        saved: &Saved,
+    ) -> Result<String> {
+        if saved.feed_url.as_deref() != Some(feed.url()) {
+            anyhow::bail!("a saved entry for another feed than the one vouched for");
+        }
         self.add_saved_unvetted(did, &crate::vetted::VettedSaved::new(saved)?)
             .await
     }
@@ -450,11 +462,28 @@ impl Repo<'_> {
     }
 
     dispatch! {
-        /// Flush dirty cursors via `applyWrites`, chunked — the hottest write path.
-        /// A failure part-way leaves a prefix written; see
-        /// [`crate::atproto::ApplyWritesIncomplete`].
-        flush_read_states(cursors: &[(String, ReadState, bool)]) -> (),
+        /// Raw flush. Private: reach it through [`Repo::flush_read_states`].
+        flush_read_states_unvetted(cursors: &[(String, ReadState, bool)]) -> (),
+        label: "flush_read_states",
         rust: flush_read_states
+    }
+
+    /// Flush dirty cursors via `applyWrites`, chunked — the hottest write path.
+    /// A failure part-way leaves a prefix written; see
+    /// [`crate::atproto::ApplyWritesIncomplete`].
+    ///
+    /// **Public feeds only:** each record is a [`crate::vetted::PublicReadState`],
+    /// so a private feed's read state can't be put into the public repo here.
+    pub async fn flush_read_states(
+        &self,
+        did: &str,
+        cursors: &[(String, crate::vetted::PublicReadState, bool)],
+    ) -> Result<()> {
+        let ops: Vec<(String, ReadState, bool)> = cursors
+            .iter()
+            .map(|(rkey, record, created)| (rkey.clone(), record.record().clone(), *created))
+            .collect();
+        self.flush_read_states_unvetted(did, &ops).await
     }
 
     // ── the private-feeds space ──────────────────────────────────────────────
@@ -698,8 +727,14 @@ mod tests {
             let state = pds_state(&pds).await;
             let mut saved = Saved::new(hostile, "2026-01-01T00:00:00.000Z");
             saved.title = Some("Hostile".to_string());
+            let feed_url = "https://example.com/feed.xml";
+            saved.feed_url = Some(feed_url.to_string());
+            let feed = crate::vetted::PublicFeedRef::of(&state.db, DID, feed_url)
+                .await
+                .unwrap()
+                .expect("a feed nobody holds privately is public");
 
-            let _ = state.repo().add_saved(DID, &saved).await;
+            let _ = state.repo().add_saved(DID, &feed, &saved).await;
 
             let bodies = seen.lock().unwrap().clone();
             assert!(
