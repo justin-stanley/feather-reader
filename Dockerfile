@@ -74,7 +74,7 @@ FROM caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20f
 # ---------------------------------------------------------------------------
 # Stage 3 — Runtime: debian:bookworm-slim (glibc, matching the builder).
 # ---------------------------------------------------------------------------
-FROM debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3 AS runtime
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 
 # tini for correct PID1 semantics (zombie reaping + signal forwarding);
 # ca-certificates for outbound HTTPS (feed fetch + atproto — rustls ships its own
