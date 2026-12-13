@@ -360,8 +360,13 @@ impl LoggedUrl<'_> {
         // **What is printed is the raw string, not what parsed.** `url::Url`
         // silently strips tabs and newlines, so `https://e.example/feed\nWARN
         // …` parses, classifies public, and would write a forged line into
-        // the log. A control character anywhere is redacted.
-        if url.chars().any(char::is_control) {
+        // the log; bidi overrides and U+2028/2029 survive the parse and
+        // reorder or split the line. **An allowlist, for the reason the
+        // at-URI rkey check gives above:** `char::is_control` was this file's
+        // blacklist once, and leaked through a bidi override. Anything but
+        // printable ASCII is redacted, which a non-ASCII URL costs only its
+        // log line.
+        if !url.bytes().all(|b| b.is_ascii_graphic()) {
             return false;
         }
         let recognised = url.starts_with(crate::atproto::AT_URI_PREFIX)
@@ -2812,12 +2817,23 @@ mod tests {
 
     /// The seed: `default`, or `FEATHERREADER_TEST_SEED` (hex) to sample
     /// elsewhere. Every failure message prints the seed in use.
+    ///
+    /// A set value that isn't a non-zero hex number (`0x` optional, any case)
+    /// panics rather than quietly running the default: a seed copied from a
+    /// failure must reproduce that failure or say why it can't.
     fn seed(default: u64) -> u64 {
-        std::env::var("FEATHERREADER_TEST_SEED")
-            .ok()
-            .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
-            .filter(|&s| s != 0)
-            .unwrap_or(default)
+        let Ok(raw) = std::env::var("FEATHERREADER_TEST_SEED") else {
+            return default;
+        };
+        let hex = raw
+            .trim()
+            .trim_start_matches("0x")
+            .trim_start_matches("0X")
+            .replace('_', "");
+        match u64::from_str_radix(&hex, 16) {
+            Ok(seed) if seed != 0 => seed,
+            _ => panic!("FEATHERREADER_TEST_SEED={raw:?} is not a non-zero hex seed"),
+        }
     }
 
     /// `s` with each letter's case chosen at random: `Token`, `aPiKeY`.
@@ -2895,21 +2911,41 @@ mod tests {
         }
     }
 
-    /// **A private URL is redacted however it arrives**: without its scheme
-    /// (the #378 case: it doesn't parse, so the classifier calls it public),
-    /// or with a tab, newline or other control character inside it (which
-    /// `url::Url` strips, so the parsed URL and the printed string differ).
+    /// What may not be printed raw: ASCII and C1 controls, bidi overrides and
+    /// isolates, line and paragraph separators, a zero-width space, a space,
+    /// and plain non-ASCII. `url::Url` strips the first three outright and
+    /// percent-encodes the rest, so the parsed URL and the printed string
+    /// differ for every one of them.
+    const UNPRINTABLE: &[&str] = &[
+        "\t", "\n", "\r", "\u{7}", "\u{1b}", "\u{7f}", "\u{85}", "\u{202e}", "\u{2066}",
+        "\u{2028}", "\u{2029}", "\u{200b}", " ", "é", "日",
+    ];
+
+    /// **A URL is redacted however it is mangled**: a private one without its
+    /// scheme (the #378 case: it doesn't parse, so the classifier calls it
+    /// public), and a PUBLIC one with any [`UNPRINTABLE`] character inside it,
+    /// which only the printable-ASCII check redacts.
     #[test]
-    fn a_private_url_is_redacted_however_it_is_mangled() {
+    fn a_url_is_redacted_however_it_is_mangled() {
         let seed = seed(0xC0FF_EE11);
         let mut rng = Rng(seed);
-        let controls = ["\t", "\n", "\r", "\u{7}", "\u{1b}", "\u{7f}"];
         for i in 0..10_000 {
-            let url = private_url(&mut rng);
-            let bare = url.trim_start_matches("https://").to_string();
-            let mut injected = url.clone();
-            let at = 8 + rng.below(url.len() - 8);
-            injected.insert_str(at, rng.pick(&controls));
+            let bare = private_url(&mut rng)
+                .trim_start_matches("https://")
+                .to_string();
+            let public = format!(
+                "https://f{}.example/feed.xml?page={}",
+                rng.below(1000),
+                rng.below(9)
+            );
+            assert_eq!(
+                LoggedUrl(&public).to_string(),
+                public,
+                "seed {seed:#x}, case {i}"
+            );
+            let mut injected = public.clone();
+            let at = 8 + rng.below(public.len() - 7);
+            injected.insert_str(at, rng.pick(UNPRINTABLE));
             for mangled in [bare, injected] {
                 assert_eq!(
                     LoggedUrl(&mangled).to_string(),
@@ -2920,36 +2956,38 @@ mod tests {
         }
     }
 
-    /// **`LoggedUrl` prints its input or the marker; it prints only a
-    /// recognised URL without control characters, and never one the
-    /// classifier calls private.** Over 20,000 URL-shaped and noisy strings,
-    /// control characters included.
+    /// **`LoggedUrl` prints its input or the marker, and what it prints is a
+    /// schemed URL of printable ASCII**, over 20,000 URL-shaped and noisy
+    /// strings drawn from printable ASCII and [`UNPRINTABLE`]. (Whether a
+    /// printed URL is public is the classifier's own definition; the first
+    /// test samples that independently.)
     #[test]
     fn logged_url_prints_only_its_input_or_the_marker_sampled() {
         let seed = seed(0xFACE_B00C);
         let mut rng = Rng(seed);
-        let mut alphabet: Vec<u8> = (0x20..0x7f).collect();
-        alphabet.extend_from_slice(b"\t\n\r\x07\x1b\x7f");
+        let ascii: Vec<String> = (0x20u8..0x7f).map(|b| (b as char).to_string()).collect();
+        let mut pieces: Vec<&str> = ascii.iter().map(String::as_str).collect();
+        // Twice over, so a good share of strings holds an unprintable one.
+        for _ in 0..2 {
+            pieces.extend_from_slice(UNPRINTABLE);
+        }
         let prefixes = ["https://e.example/", "http://e.example/", ""];
         for i in 0..20_000 {
             let len = rng.below(48);
-            let url = format!("{}{}", rng.pick(&prefixes), rng.string(&alphabet, len));
+            let tail: String = (0..len).map(|_| rng.pick(&pieces)).collect();
+            let url = format!("{}{tail}", rng.pick(&prefixes));
             let out = LoggedUrl(&url).to_string();
             if out == PRIVATE_URL_MARKER {
                 continue;
             }
             assert_eq!(out, url, "seed {seed:#x}, case {i}");
             assert!(
-                !url.chars().any(char::is_control),
-                "seed {seed:#x}, case {i}: {url:?} was logged with a control character"
+                url.bytes().all(|b| b.is_ascii_graphic()),
+                "seed {seed:#x}, case {i}: {url:?} was logged with an unprintable character"
             );
             assert!(
                 url.starts_with("http://") || url.starts_with("https://"),
                 "seed {seed:#x}, case {i}: {url:?} was logged without a scheme"
-            );
-            assert!(
-                !classify_feed_privacy(&url).is_private(),
-                "seed {seed:#x}, case {i}: {url} is private but was logged"
             );
         }
     }
