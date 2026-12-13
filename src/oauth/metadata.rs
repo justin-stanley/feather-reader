@@ -106,16 +106,18 @@ impl ClientConfig {
 
     /// Let this client request private feeds as well.
     ///
-    /// Refused when the base scope already names a space: the configured
-    /// `FEATHERREADER_OAUTH_SCOPE` would then carry a second, unvetted space
-    /// token into the metadata beside [`scope::PRIVATE_FEEDS_SCOPE`].
+    /// Refused when the base scope already names a space, or a permission set
+    /// that could grant one: the configured `FEATHERREADER_OAUTH_SCOPE` would
+    /// then carry a second, unvetted space grant into the metadata beside
+    /// [`scope::PRIVATE_FEEDS_SCOPE`]. Prefixes are compared ignoring case.
     pub fn with_private_feeds(mut self, on: bool) -> Result<Self> {
-        if on
-            && self
-                .scope
-                .split_whitespace()
-                .any(|t| t.starts_with("space:"))
-        {
+        let names_a_space = |t: &str| {
+            ["space:", "include:"].iter().any(|p| {
+                t.get(..p.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(p))
+            })
+        };
+        if on && self.scope.split_whitespace().any(names_a_space) {
             bail!(
                 "FEATHERREADER_OAUTH_SCOPE must not name a space while \
                  FEATHERREADER_PRIVATE_FEEDS is on, got {:?}",
@@ -517,12 +519,28 @@ mod tests {
     /// the flag: the metadata would carry two space tokens, one unvetted.
     #[test]
     fn a_configured_space_scope_is_refused_with_the_flag_on() {
+        for extra in [
+            "space:community.lexicon.rss.library",
+            "Space:community.lexicon.rss.library",
+            "SPACE:anything",
+            "include:community.lexicon.rss.permissions",
+            "INCLUDE:x.y.z",
+        ] {
+            let cfg = ClientConfig::new(
+                "https://feather-reader.com",
+                &format!("atproto transition:generic {extra}"),
+                false,
+            )
+            .unwrap();
+            assert!(cfg.with_private_feeds(true).is_err(), "{extra}");
+        }
+        // Off, the operator's scope is theirs to set, as before.
         let cfg = ClientConfig::new(
             "https://feather-reader.com",
             "atproto transition:generic space:community.lexicon.rss.library",
             false,
         )
         .unwrap();
-        assert!(cfg.with_private_feeds(true).is_err());
+        assert!(cfg.with_private_feeds(false).is_ok());
     }
 }

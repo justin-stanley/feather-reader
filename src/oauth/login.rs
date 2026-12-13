@@ -127,11 +127,25 @@ where
     // First, before anything leaves the process: a scope the metadata doesn't
     // list would only be refused by the authorization server, after a resolve
     // and a discovery that leave nothing to show for it.
-    let scope = runtime.client.request_scope(request)?;
+    let mut scope = runtime.client.request_scope(request)?;
 
     let account = resolve(subject.to_string())
         .await
         .with_context(|| format!("resolving {subject:?}"))?;
+
+    // **A sign-in keeps a space grant the account already holds.** The
+    // callback's session upsert replaces `granted_scope` with whatever this
+    // request is granted, so asking for the base scope here would silently
+    // revoke private feeds on every routine sign-in. With the flag off the
+    // widened scope can't be requested, and the grant lapses: that is the
+    // kill switch, not a loss.
+    if request == ScopeRequest::Base {
+        if let Ok(widened) = runtime.client.request_scope(ScopeRequest::PrivateFeeds) {
+            if holds_space_grant(runtime, pool, &account.did).await {
+                scope = widened;
+            }
+        }
+    }
 
     // No prior issuer: this IS the login that establishes one. Passed
     // explicitly so the `None` is visible to a test rather than buried in an
@@ -224,6 +238,17 @@ where
         )?,
         binding_token,
     })
+}
+
+/// Whether `did`'s stored session was granted the private-feeds space.
+///
+/// An unreadable session counts as no grant: the sign-in then asks for the
+/// base scope, which is what it would have done before the account opted in.
+async fn holds_space_grant(runtime: &OauthRuntime, pool: &sqlx::SqlitePool, did: &str) -> bool {
+    match store::get_session(pool, &runtime.codec, did).await {
+        Ok(Some(session)) => super::scope::SpaceGrant::parse(&session.granted_scope, did).is_some(),
+        _ => false,
+    }
 }
 
 /// Who logged in.
@@ -1343,6 +1368,84 @@ mod tests {
             format!("{err:#}").contains("FEATHERREADER_PRIVATE_FEEDS"),
             "{err:#}"
         );
+    }
+
+    /// Store a session for the test account, granted `granted_scope`.
+    async fn store_session_granted(
+        pool: &sqlx::SqlitePool,
+        runtime: &crate::oauth::runtime::OauthRuntime,
+        granted_scope: &str,
+    ) {
+        crate::oauth::store::put_session(
+            pool,
+            &runtime.codec,
+            &crate::oauth::store::OAuthSession {
+                sub: PENDING_DID.into(),
+                issuer: START_ISSUER.into(),
+                aud: START_PDS.into(),
+                dpop_key_jwk: "{}".into(),
+                access_token: "tok".into(),
+                refresh_token: "ref".into(),
+                token_type: "DPoP".into(),
+                granted_scope: granted_scope.into(),
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    /// The scope a plain sign-in pushes, given the flag and the account's
+    /// stored grant (`None`: no session).
+    async fn base_sign_in_scope(private_feeds: bool, granted: Option<&str>) -> String {
+        let pool = empty_pool().await;
+        let runtime = runtime_with("https://app.example.com", private_feeds);
+        if let Some(granted) = granted {
+            store_session_granted(&pool, &runtime, granted).await;
+        }
+        let (started, pushed) = run_start(&runtime, &pool, 1_700_000_000).await;
+        started.unwrap();
+        let scope = {
+            let c = pushed.lock().unwrap();
+            param(&c[0].params, "scope").unwrap().to_string()
+        };
+        let pending = crate::oauth::store::take_pending(
+            &pool,
+            &runtime.codec,
+            &pushed_state(&pushed),
+            1_700_000_000,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            pending.requested_scope, scope,
+            "pushed and stored must agree"
+        );
+        scope
+    }
+
+    /// **Signing in again keeps private feeds.** The callback replaces the
+    /// stored grant with the new one, so a base-scope sign-in by an account
+    /// that opted in would revoke its space grant.
+    #[tokio::test]
+    async fn a_sign_in_keeps_a_space_grant_the_account_holds() {
+        use crate::oauth::scope::{BASE_SCOPE, PRIVATE_FEEDS_SCOPE};
+        let widened = format!("{BASE_SCOPE} {PRIVATE_FEEDS_SCOPE}");
+        let granted = format!(
+            "{BASE_SCOPE} space:community.lexicon.rss.library?authority={PENDING_DID}\
+             &collection=community.lexicon.rss.subscription&manage=create"
+        );
+        assert_eq!(base_sign_in_scope(true, Some(&granted)).await, widened);
+
+        // Nothing to keep: no session, or one without the space.
+        assert_eq!(base_sign_in_scope(true, None).await, BASE_SCOPE);
+        assert_eq!(base_sign_in_scope(true, Some(BASE_SCOPE)).await, BASE_SCOPE);
+        // Someone else's space isn't this account's grant.
+        let foreign = granted.replace(PENDING_DID, "did:plc:someoneelse");
+        assert_eq!(base_sign_in_scope(true, Some(&foreign)).await, BASE_SCOPE);
+        // Flag off is the kill switch: the grant lapses at the next sign-in.
+        assert_eq!(base_sign_in_scope(false, Some(&granted)).await, BASE_SCOPE);
     }
 
     /// **A failed PAR push stores nothing.**

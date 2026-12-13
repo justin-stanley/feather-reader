@@ -69,26 +69,44 @@ impl SpaceGrant {
     /// `None` means no usable grant: no token, another type, or another
     /// authority.
     pub fn parse(granted: &str, did: &str) -> Option<Self> {
-        granted.split_whitespace().find_map(|token| {
-            let rest = token.strip_prefix("space:")?;
-            let (space_type, query) = rest.split_once('?').unwrap_or((rest, ""));
-            if space_type != SPACE_TYPE {
-                return None;
+        // **Every usable token counts, merged.** A PDS may split one grant
+        // across several tokens of the type; reading only the first would
+        // drop what the others allow. A token naming another authority adds
+        // nothing, and doesn't void the rest.
+        let mut grant: Option<SpaceGrant> = None;
+        for token in granted.split_whitespace() {
+            if let Some(found) = Self::parse_token(token, did) {
+                let merged = grant.get_or_insert_with(|| SpaceGrant {
+                    collections: Vec::new(),
+                    manage: Vec::new(),
+                });
+                merged.collections.extend(found.collections);
+                merged.manage.extend(found.manage);
             }
-            let mut grant = SpaceGrant {
-                collections: Vec::new(),
-                manage: Vec::new(),
-            };
-            for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
-                match &*key {
-                    "authority" if value != did => return None,
-                    "collection" => grant.collections.push(value.into_owned()),
-                    "manage" => grant.manage.push(value.into_owned()),
-                    _ => {}
-                }
+        }
+        grant
+    }
+
+    /// One `space:` token, if it names [`SPACE_TYPE`] for `did`.
+    fn parse_token(token: &str, did: &str) -> Option<Self> {
+        let rest = token.strip_prefix("space:")?;
+        let (space_type, query) = rest.split_once('?').unwrap_or((rest, ""));
+        if space_type != SPACE_TYPE {
+            return None;
+        }
+        let mut grant = SpaceGrant {
+            collections: Vec::new(),
+            manage: Vec::new(),
+        };
+        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            match &*key {
+                "authority" if value != did => return None,
+                "collection" => grant.collections.push(value.into_owned()),
+                "manage" => grant.manage.push(value.into_owned()),
+                _ => {}
             }
-            Some(grant)
-        })
+        }
+        Some(grant)
     }
 
     /// Whether records of `collection` may be written in the space.
@@ -108,6 +126,12 @@ impl SpaceGrant {
 
     /// Whether every collection a private feed writes is covered: its
     /// subscription, read state and saved entries.
+    ///
+    /// **Not folders**, deliberately. v1 writes no folder into the space (a
+    /// private subscription may sit in an existing public folder, §1), so a
+    /// grant without `folder` is complete for v1. The request asks for it so a
+    /// later "private folder" needs no new consent; whatever writes the first
+    /// one must check `covers(nsid::FOLDER)` itself.
     pub fn covers_private_feeds(&self) -> bool {
         [nsid::SUBSCRIPTION, nsid::READ_STATE, nsid::SAVED]
             .iter()
@@ -207,6 +231,42 @@ mod tests {
             &format!("authority={DID}&authority=did:plc:someoneelse"),
         );
         assert_eq!(SpaceGrant::parse(&granted, DID), None);
+    }
+
+    /// A grant split across tokens is merged: each adds what it allows.
+    #[test]
+    fn tokens_of_the_type_are_merged() {
+        let granted = [
+            BASE_SCOPE.to_string(),
+            format!(
+                "space:{SPACE_TYPE}?authority={DID}&collection={}",
+                nsid::SUBSCRIPTION
+            ),
+            format!(
+                "space:{SPACE_TYPE}?collection={}&collection={}&manage=create",
+                nsid::SAVED,
+                nsid::READ_STATE
+            ),
+        ]
+        .join(" ");
+        let grant = SpaceGrant::parse(&granted, DID).expect("a grant");
+        assert!(grant.covers_private_feeds());
+        assert!(grant.may_create_space());
+    }
+
+    /// A token for someone else's space adds nothing, and doesn't void this
+    /// account's own token.
+    #[test]
+    fn a_foreign_token_beside_ours_is_ignored() {
+        let ours = round_b_granted();
+        let foreign = format!(
+            "space:{SPACE_TYPE}?authority=did:plc:someoneelse&collection=app.bsky.feed.post"
+        );
+        for granted in [format!("{ours} {foreign}"), format!("{foreign} {ours}")] {
+            let grant = SpaceGrant::parse(&granted, DID).expect("our grant survives");
+            assert!(grant.covers_private_feeds());
+            assert!(!grant.covers("app.bsky.feed.post"));
+        }
     }
 
     /// Another space type, or a type that merely starts with ours, is not ours.
