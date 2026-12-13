@@ -357,6 +357,18 @@ impl LoggedUrl<'_> {
     /// fails closed on anything malformed. `url::Url` can't parse a real one:
     /// it reads `did:plc:…` as a host and a port.
     pub fn is_loggable(url: &str) -> bool {
+        // **What is printed is the raw string, not what parsed.** `url::Url`
+        // silently strips tabs and newlines, so `https://e.example/feed\nWARN
+        // …` parses, classifies public, and would write a forged line into
+        // the log; bidi overrides and U+2028/2029 survive the parse and
+        // reorder or split the line. **An allowlist, for the reason the
+        // at-URI rkey check gives above:** `char::is_control` was this file's
+        // blacklist once, and leaked through a bidi override. Anything but
+        // printable ASCII is redacted, which a non-ASCII URL costs only its
+        // log line.
+        if !url.bytes().all(|b| b.is_ascii_graphic()) {
+            return false;
+        }
         let recognised = url.starts_with(crate::atproto::AT_URI_PREFIX)
             || url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"));
         recognised && !classify_feed_privacy(url).is_private()
@@ -2767,6 +2779,217 @@ mod tests {
         let publication =
             "at://did:plc:ohutz6x5acjmpuulp3x7wxxc/site.standard.publication/3lab2c4d5e6f7g8h";
         assert_eq!(LoggedUrl(publication).to_string(), publication);
+    }
+
+    /// A tiny deterministic generator (xorshift64*) for the randomised tests
+    /// below: no dependency, and a failure reproduces from the printed seed.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+        fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
+            from[self.below(from.len())]
+        }
+        fn string(&mut self, alphabet: &[u8], len: usize) -> String {
+            (0..len)
+                .map(|_| alphabet[self.below(alphabet.len())] as char)
+                .collect()
+        }
+    }
+
+    const BASE64URL: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+    /// The credential keys the classifier must know, written out here rather
+    /// than read from `SECRET_QUERY_KEYS`: sampling from the list under test
+    /// can't notice an entry deleted from it.
+    const EXPECTED_SECRET_KEYS: &[&str] = &[
+        "token", "key", "auth", "secret", "k", "sig", "hash", "access", "apikey", "api_key",
+        "uuid", "id", "u", "s", "p", "private", "password", "pw",
+    ];
+
+    /// The seed: `default`, or `FEATHERREADER_TEST_SEED` (hex) to sample
+    /// elsewhere. Every failure message prints the seed in use.
+    ///
+    /// A set value that isn't a non-zero hex number (`0x` optional, any case)
+    /// panics rather than quietly running the default: a seed copied from a
+    /// failure must reproduce that failure or say why it can't.
+    fn seed(default: u64) -> u64 {
+        let Ok(raw) = std::env::var("FEATHERREADER_TEST_SEED") else {
+            return default;
+        };
+        let hex = raw
+            .trim()
+            .trim_start_matches("0x")
+            .trim_start_matches("0X")
+            .replace('_', "");
+        match u64::from_str_radix(&hex, 16) {
+            Ok(seed) if seed != 0 => seed,
+            _ => panic!("FEATHERREADER_TEST_SEED={raw:?} is not a non-zero hex seed"),
+        }
+    }
+
+    /// `s` with each letter's case chosen at random: `Token`, `aPiKeY`.
+    fn any_case(rng: &mut Rng, s: &str) -> String {
+        s.chars()
+            .map(|c| {
+                if rng.below(2) == 0 {
+                    c.to_ascii_uppercase()
+                } else {
+                    c
+                }
+            })
+            .collect()
+    }
+
+    /// A feed URL with one credential parameter, a key from
+    /// [`EXPECTED_SECRET_KEYS`] in any case with an opaque value of 8 to 15
+    /// base64url characters. Short on purpose: from 16 characters the generic
+    /// entropy rule catches a value whatever its key, so only this range tests
+    /// the named-credential rule. On YouTube's feed path the public
+    /// `channel_id` rides along, so the allowlist's "only public keys" rule is
+    /// what is tested there.
+    fn private_url(rng: &mut Rng) -> String {
+        let hosts = [
+            "f.example",
+            "www.youtube.com",
+            "news.example.org",
+            "a.b.c.example",
+        ];
+        let paths = ["/feed", "/feeds/videos.xml", "/", "/rss.xml", "/blog/atom"];
+        let key = rng.pick(EXPECTED_SECRET_KEYS);
+        let key = any_case(rng, key);
+        let len = 8 + rng.below(8);
+        let secret = format!("{key}={}", rng.string(BASE64URL, len));
+        let (host, path) = (rng.pick(&hosts), rng.pick(&paths));
+        let query = match rng.below(3) {
+            0 => format!("channel_id=UC{}&{secret}", rng.string(BASE64URL, 22)),
+            1 => format!("{secret}&channel_id=UC{}", rng.string(BASE64URL, 22)),
+            _ => secret,
+        };
+        format!("https://{host}{path}?{query}")
+    }
+
+    /// The list the classifier uses still names every expected key.
+    #[test]
+    fn every_expected_credential_key_is_known() {
+        for key in EXPECTED_SECRET_KEYS {
+            assert!(
+                SECRET_QUERY_KEYS.contains(key),
+                "{key} is no longer a credential key"
+            );
+        }
+    }
+
+    /// **Any credential parameter with an opaque value makes a feed private,
+    /// and it is logged as the marker**, on any host and path, beside YouTube's
+    /// public `channel_id` included. Sampled rather than proved: a Kani model
+    /// checker pass never finished this property, because every path runs
+    /// through `url::Url::parse`.
+    #[test]
+    fn every_credential_parameter_with_an_opaque_value_is_private_and_redacted() {
+        let seed = seed(0x5EED_F00D);
+        let mut rng = Rng(seed);
+        for i in 0..20_000 {
+            let url = private_url(&mut rng);
+            assert!(
+                classify_feed_privacy(&url).is_private(),
+                "seed {seed:#x}, case {i}: {url} classified public"
+            );
+            assert_eq!(
+                LoggedUrl(&url).to_string(),
+                PRIVATE_URL_MARKER,
+                "seed {seed:#x}, case {i}: {url}"
+            );
+        }
+    }
+
+    /// What may not be printed raw: ASCII and C1 controls, bidi overrides and
+    /// isolates, line and paragraph separators, a zero-width space, a space,
+    /// and plain non-ASCII. `url::Url` strips the first three outright and
+    /// percent-encodes the rest, so the parsed URL and the printed string
+    /// differ for every one of them.
+    const UNPRINTABLE: &[&str] = &[
+        "\t", "\n", "\r", "\u{7}", "\u{1b}", "\u{7f}", "\u{85}", "\u{202e}", "\u{2066}",
+        "\u{2028}", "\u{2029}", "\u{200b}", " ", "é", "日",
+    ];
+
+    /// **A URL is redacted however it is mangled**: a private one without its
+    /// scheme (the #378 case: it doesn't parse, so the classifier calls it
+    /// public), and a PUBLIC one with any [`UNPRINTABLE`] character inside it,
+    /// which only the printable-ASCII check redacts.
+    #[test]
+    fn a_url_is_redacted_however_it_is_mangled() {
+        let seed = seed(0xC0FF_EE11);
+        let mut rng = Rng(seed);
+        for i in 0..10_000 {
+            let bare = private_url(&mut rng)
+                .trim_start_matches("https://")
+                .to_string();
+            let public = format!(
+                "https://f{}.example/feed.xml?page={}",
+                rng.below(1000),
+                rng.below(9)
+            );
+            assert_eq!(
+                LoggedUrl(&public).to_string(),
+                public,
+                "seed {seed:#x}, case {i}"
+            );
+            let mut injected = public.clone();
+            let at = 8 + rng.below(public.len() - 7);
+            injected.insert_str(at, rng.pick(UNPRINTABLE));
+            for mangled in [bare, injected] {
+                assert_eq!(
+                    LoggedUrl(&mangled).to_string(),
+                    PRIVATE_URL_MARKER,
+                    "seed {seed:#x}, case {i}: {mangled:?}"
+                );
+            }
+        }
+    }
+
+    /// **`LoggedUrl` prints its input or the marker, and what it prints is a
+    /// schemed URL of printable ASCII**, over 20,000 URL-shaped and noisy
+    /// strings drawn from printable ASCII and [`UNPRINTABLE`]. (Whether a
+    /// printed URL is public is the classifier's own definition; the first
+    /// test samples that independently.)
+    #[test]
+    fn logged_url_prints_only_its_input_or_the_marker_sampled() {
+        let seed = seed(0xFACE_B00C);
+        let mut rng = Rng(seed);
+        let ascii: Vec<String> = (0x20u8..0x7f).map(|b| (b as char).to_string()).collect();
+        let mut pieces: Vec<&str> = ascii.iter().map(String::as_str).collect();
+        // Twice over, so a good share of strings holds an unprintable one.
+        for _ in 0..2 {
+            pieces.extend_from_slice(UNPRINTABLE);
+        }
+        let prefixes = ["https://e.example/", "http://e.example/", ""];
+        for i in 0..20_000 {
+            let len = rng.below(48);
+            let tail: String = (0..len).map(|_| rng.pick(&pieces)).collect();
+            let url = format!("{}{tail}", rng.pick(&prefixes));
+            let out = LoggedUrl(&url).to_string();
+            if out == PRIVATE_URL_MARKER {
+                continue;
+            }
+            assert_eq!(out, url, "seed {seed:#x}, case {i}");
+            assert!(
+                url.bytes().all(|b| b.is_ascii_graphic()),
+                "seed {seed:#x}, case {i}: {url:?} was logged with an unprintable character"
+            );
+            assert!(
+                url.starts_with("http://") || url.starts_with("https://"),
+                "seed {seed:#x}, case {i}: {url:?} was logged without a scheme"
+            );
+        }
     }
 
     /// **A string that isn't recognisably a public feed URL is redacted.** The
