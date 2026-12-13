@@ -2769,6 +2769,100 @@ mod tests {
         assert_eq!(LoggedUrl(publication).to_string(), publication);
     }
 
+    /// A tiny deterministic generator (xorshift64*) for the randomised tests
+    /// below: no dependency, and a failure reproduces from the printed seed.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+        fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
+            from[self.below(from.len())]
+        }
+        fn string(&mut self, alphabet: &[u8], len: usize) -> String {
+            (0..len)
+                .map(|_| alphabet[self.below(alphabet.len())] as char)
+                .collect()
+        }
+    }
+
+    const BASE64URL: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+    /// **Any credential parameter with an opaque value makes a feed private,
+    /// and it is logged as the marker**, on any host and path, the YouTube
+    /// exception included. Sampled rather than proved: a Kani model checker
+    /// pass never finished this property, because every path runs through
+    /// `url::Url::parse`. 20,000 URLs over every key in `SECRET_QUERY_KEYS`,
+    /// values of 8 to 40 base64url characters, in either case.
+    #[test]
+    fn every_credential_parameter_with_an_opaque_value_is_private_and_redacted() {
+        let seed = 0x5EED_F00D_u64;
+        let mut rng = Rng(seed);
+        let hosts = [
+            "f.example",
+            "www.youtube.com",
+            "news.example.org",
+            "a.b.c.example",
+        ];
+        let paths = ["/feed", "/feeds/videos.xml", "/", "/rss.xml", "/blog/atom"];
+        for i in 0..20_000 {
+            let key = rng.pick(SECRET_QUERY_KEYS);
+            let key = if rng.below(2) == 0 {
+                key.to_string()
+            } else {
+                key.to_ascii_uppercase()
+            };
+            let len = 8 + rng.below(33);
+            let value = rng.string(BASE64URL, len);
+            let url = format!(
+                "https://{}{}?{key}={value}",
+                rng.pick(&hosts),
+                rng.pick(&paths)
+            );
+            assert!(
+                classify_feed_privacy(&url).is_private(),
+                "seed {seed:#x}, case {i}: {url} classified public"
+            );
+            assert_eq!(LoggedUrl(&url).to_string(), PRIVATE_URL_MARKER, "{url}");
+        }
+    }
+
+    /// **`LoggedUrl` prints its input or the marker, and never prints a URL
+    /// the classifier calls private**, over 20,000 strings: URL-shaped ones
+    /// with random paths and queries, and arbitrary printable noise.
+    #[test]
+    fn logged_url_prints_only_its_input_or_the_marker_sampled() {
+        let seed = 0xC0FF_EE11_u64;
+        let mut rng = Rng(seed);
+        let printable: Vec<u8> = (0x20..0x7f).collect();
+        let prefixes = [
+            "https://e.example/",
+            "http://e.example/",
+            "at://",
+            "",
+            "ftp://e.example/",
+        ];
+        for i in 0..20_000 {
+            let len = rng.below(48);
+            let url = format!("{}{}", rng.pick(&prefixes), rng.string(&printable, len));
+            let out = LoggedUrl(&url).to_string();
+            if out != PRIVATE_URL_MARKER {
+                assert_eq!(out, url, "seed {seed:#x}, case {i}");
+                assert!(
+                    !classify_feed_privacy(&url).is_private(),
+                    "seed {seed:#x}, case {i}: {url} is private but was logged"
+                );
+            }
+        }
+    }
+
     /// **A string that isn't recognisably a public feed URL is redacted.** The
     /// classifier calls an unparseable string public; the logger mustn't, or a
     /// tokened URL pasted without its scheme is logged in full.
