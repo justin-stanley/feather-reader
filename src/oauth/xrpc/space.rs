@@ -33,7 +33,14 @@ impl Repo<'_> {
         Ok(Support::from_list_spaces(&self.space_list().await))
     }
 
-    /// The account's spaces of the private-feeds type.
+    /// The account's own spaces of the private-feeds type.
+    ///
+    /// **Filtered here, not trusted to the PDS's filter**: a listing that
+    /// ignored `spaceType`/`spaceDid`, or named spaces this account is only a
+    /// member of, must not read as this account's private library. An entry
+    /// that doesn't parse is another app's or another shape's, and is skipped
+    /// rather than failing the whole listing; only a missing `spaces` field
+    /// fails it.
     pub async fn space_list(&self) -> Result<Vec<SpaceRef>> {
         let nsid = "com.atproto.space.listSpaces";
         let value = self
@@ -46,16 +53,12 @@ impl Repo<'_> {
             .get("spaces")
             .and_then(Value::as_array)
             .with_context(|| format!("{nsid} returned no spaces field"))?;
-        entries
+        Ok(entries
             .iter()
-            .map(|entry| {
-                entry
-                    .get("space")
-                    .and_then(Value::as_str)
-                    .and_then(SpaceRef::parse)
-                    .with_context(|| format!("{nsid} listed an unreadable space"))
-            })
-            .collect()
+            .filter_map(|entry| entry.get("space").and_then(Value::as_str))
+            .filter_map(SpaceRef::parse)
+            .filter(|space| space.did() == self.session.sub && space.space_type() == SPACE_TYPE)
+            .collect())
     }
 
     /// Create the personal space. `SpaceAlreadyExists` is success: the space is
@@ -69,13 +72,15 @@ impl Repo<'_> {
             "policy": { "$type": PERSONAL_POLICY },
         });
         match self.space_post(nsid, &body).await {
-            Ok(value) => {
-                let answered = value.get("space").and_then(Value::as_str);
-                if answered.and_then(SpaceRef::parse).as_ref() != Some(&space) {
-                    bail!("{nsid} created a space other than the personal one: {answered:?}");
+            // A 200 means the PDS committed. An answer naming another space is
+            // refused; one naming none is the personal space, as asked:
+            // failing it would report an opt-in as failed that succeeded.
+            Ok(value) => match value.get("space").and_then(Value::as_str) {
+                Some(answered) if SpaceRef::parse(answered).as_ref() != Some(&space) => {
+                    bail!("{nsid} created a space other than the personal one: {answered:?}")
                 }
-                Ok((space, SpaceCreated::Created))
-            }
+                _ => Ok((space, SpaceCreated::Created)),
+            },
             Err(err) if matches!(rejection(&err), Some((400 | 409, "SpaceAlreadyExists"))) => {
                 Ok((space, SpaceCreated::AlreadyExisted))
             }
@@ -156,18 +161,20 @@ impl Repo<'_> {
             Err(err) if is_record_not_found(&err) => return Ok(None),
             Err(err) => return Err(err),
         };
-        let answered = value
-            .get("uri")
-            .and_then(Value::as_str)
-            .and_then(SpaceRecordRef::parse);
+        // bsky.social sends `uri` (round b); a `uri` naming another record is
+        // refused, and one that's absent is the record asked for, as a space
+        // listing's entries are without one.
         let expected = SpaceRecordRef {
             space: space.clone(),
             repo: self.session.sub.clone(),
             collection: collection.to_string(),
             rkey: rkey.to_string(),
         };
-        if answered.as_ref() != Some(&expected) {
-            bail!("{nsid} answered for a different record");
+        if let Some(answered) = value.get("uri") {
+            let answered = answered.as_str().and_then(SpaceRecordRef::parse);
+            if answered.as_ref() != Some(&expected) {
+                bail!("{nsid} answered for a different record");
+            }
         }
         match value.get("value") {
             Some(record) if record.is_object() => Ok(Some(SpaceRecord {
@@ -281,15 +288,20 @@ impl Repo<'_> {
                 .get("cursor")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
+            // **An empty page with a NEW cursor is followed**, unlike on the
+            // public walk: pagination in a space is unproven (§5), and stopping
+            // there would hand a short list to the sync. A repeated cursor on
+            // an empty page is the end; on a non-empty one it's refused, as on
+            // the public walk. The page cap bounds either way.
             match next {
-                Some(next) if got > 0 && Some(&next) == cursor.as_ref() => {
+                Some(next) if Some(&next) == cursor.as_ref() && got > 0 => {
                     return Err(UnreadableListing::RepeatedCursor {
                         collection: collection.to_string(),
                         held: out.len(),
                     }
                     .into());
                 }
-                Some(next) if got > 0 => cursor = Some(next),
+                Some(next) if Some(&next) != cursor.as_ref() => cursor = Some(next),
                 _ => return Ok(out),
             }
         }
@@ -301,9 +313,12 @@ impl Repo<'_> {
         .into())
     }
 
-    /// Refuse a space this session doesn't own, before anything is sent.
+    /// Refuse any space but this account's personal private-feeds space,
+    /// before anything is sent. **The key too**, not only the DID and type:
+    /// another client may keep a space of the same type under another key,
+    /// and FeatherReader touches only what it created.
     fn own(&self, space: &SpaceRef) -> Result<()> {
-        if space.did() != self.session.sub || space.space_type() != SPACE_TYPE {
+        if SpaceRef::personal(&self.session.sub).ok().as_ref() != Some(space) {
             bail!("refusing a space call outside this account's private-feeds space");
         }
         Ok(())
@@ -431,6 +446,11 @@ mod tests {
         listing: Option<Listing>,
         /// Answer writes with this `uri` instead of the record's own.
         wrong_uri: Option<String>,
+        /// More `listSpaces` entries, after the personal space's.
+        extra_spaces: Vec<Value>,
+        /// Leave `space` out of createSpace's answer and `uri` out of
+        /// getRecord's: shapes a PDS may use that the spike didn't see.
+        bare_answers: bool,
         seen: Vec<Seen>,
     }
 
@@ -459,17 +479,22 @@ mod tests {
             let text = |v: &Value| v.as_str().unwrap().to_string();
             match nsid {
                 "com.atproto.space.listSpaces" => {
-                    let spaces: Vec<Value> = self
+                    let mut spaces: Vec<Value> = self
                         .space
                         .then(|| json!({ "space": space_uri(), "repoRev": "r", "spaceRev": "s" }))
                         .into_iter()
                         .collect();
+                    spaces.extend(self.extra_spaces.iter().cloned());
                     (200, json!({ "spaces": spaces }))
                 }
                 "com.atproto.space.createSpace" if self.space => err(400, "SpaceAlreadyExists"),
                 "com.atproto.space.createSpace" => {
                     self.space = true;
-                    (200, json!({ "space": space_uri() }))
+                    if self.bare_answers {
+                        (200, json!({}))
+                    } else {
+                        (200, json!({ "space": space_uri() }))
+                    }
                 }
                 "com.atproto.space.deleteSpace" => {
                     self.space = false;
@@ -500,6 +525,9 @@ mod tests {
                 "com.atproto.space.getRecord" => {
                     let (c, k) = (q["collection"].clone(), q["rkey"].clone());
                     match self.records.get(&(c.clone(), k.clone())) {
+                        Some(v) if self.bare_answers => {
+                            (200, json!({ "cid": "bafyrei", "value": v }))
+                        }
                         Some(v) => (
                             200,
                             json!({ "uri": record_uri(&c, &k), "cid": "bafyrei", "value": v }),
@@ -790,11 +818,15 @@ mod tests {
     async fn a_foreign_space_is_refused_without_a_request() {
         let h = Harness::new(Fake::default()).await;
         let repo = h.repo();
-        let foreign =
-            SpaceRef::parse(&format!("at:space/did:plc:someoneelse/{SPACE_TYPE}/self")).unwrap();
+        let foreign = SpaceRef::parse(&format!(
+            "at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/{SPACE_TYPE}/self"
+        ))
+        .unwrap();
         let other_type =
             SpaceRef::parse(&format!("at:space/{DID}/community.lexicon.rss.other/self")).unwrap();
-        for space in [foreign, other_type] {
+        // Same account, same type, another key: another client's space.
+        let other_key = SpaceRef::parse(&format!("at:space/{DID}/{SPACE_TYPE}/other")).unwrap();
+        for space in [foreign, other_type, other_key] {
             assert!(repo.space_list_records(&space, SUB).await.is_err());
             assert!(repo.space_get_record(&space, SUB, "abc").await.is_err());
             assert!(repo.space_delete_record(&space, SUB, "abc").await.is_err());
@@ -817,7 +849,7 @@ mod tests {
     async fn a_write_answered_for_another_record_is_refused() {
         for wrong in [
             format!("at://{DID}/{SUB}/abc"),
-            format!("at:space/did:plc:someoneelse/{SPACE_TYPE}/self/{DID}/{SUB}/abc"),
+            format!("at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/{SPACE_TYPE}/self/{DID}/{SUB}/abc"),
             record_uri(crate::lexicon::nsid::SAVED, "abc"),
             record_uri(SUB, "not-the-key"),
         ] {
@@ -876,9 +908,9 @@ mod tests {
         assert_eq!(got[249].rkey, "k00249");
     }
 
-    /// A cursor on an empty page ends the walk, as on the public walk.
+    /// A repeated cursor on an empty page ends the walk.
     #[tokio::test]
-    async fn a_cursor_on_an_empty_page_ends_the_listing() {
+    async fn a_repeated_cursor_on_an_empty_page_ends_the_listing() {
         let got = listing(|cursor| match cursor {
             None => (200, page(0..3, Some("c1"))),
             _ => (200, page(0..0, Some("c2"))),
@@ -886,6 +918,67 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(got.len(), 3);
+    }
+
+    /// **An empty page with a new cursor is followed**: the records after it
+    /// are part of the listing, and dropping them would drop subscriptions.
+    #[tokio::test]
+    async fn an_empty_page_with_a_new_cursor_is_followed() {
+        let got = listing(|cursor| match cursor {
+            None => (200, page(0..2, Some("c1"))),
+            Some("c1") => (200, page(0..0, Some("c2"))),
+            Some("c2") => (200, page(2..4, None)),
+            other => panic!("unexpected cursor {other:?}"),
+        })
+        .await
+        .unwrap();
+        assert_eq!(got.len(), 4);
+    }
+
+    /// **Only this account's private-feeds space is listed**, whatever the
+    /// PDS's filter let through, and an entry that doesn't parse is skipped,
+    /// not fatal.
+    #[tokio::test]
+    async fn the_space_listing_keeps_only_this_accounts_space() {
+        let h = Harness::new(Fake {
+            space: true,
+            extra_spaces: vec![
+                json!({ "space": format!("at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/{SPACE_TYPE}/self") }),
+                json!({ "space": format!("at:space/{DID}/app.other.thing/self") }),
+                json!({ "space": "at:space/not a space" }),
+                json!({ "notASpace": 1 }),
+            ],
+            ..Fake::default()
+        })
+        .await;
+        let repo = h.repo();
+        assert_eq!(repo.space_list().await.unwrap(), vec![space()]);
+        assert_eq!(repo.space_support().await.unwrap(), Support::Supported);
+    }
+
+    /// A PDS that commits but answers without `space`, or reads back without
+    /// `uri`, is still understood: the call succeeded.
+    #[tokio::test]
+    async fn bare_answers_are_still_successes() {
+        let h = Harness::new(Fake {
+            bare_answers: true,
+            ..Fake::default()
+        })
+        .await;
+        let repo = h.repo();
+        assert_eq!(
+            repo.space_create().await.unwrap(),
+            (space(), SpaceCreated::Created)
+        );
+        repo.space_put_record(&space(), SUB, "abc", &subscription("https://a.example/f"))
+            .await
+            .unwrap();
+        let got = repo
+            .space_get_record(&space(), SUB, "abc")
+            .await
+            .unwrap()
+            .expect("the record");
+        assert_eq!(got.value["url"], "https://a.example/f");
     }
 
     #[tokio::test]
