@@ -329,6 +329,50 @@ fn is_storable_at_authority(authority: &str) -> bool {
     crate::oauth::identity::is_atproto_did(authority)
 }
 
+/// What [`LoggedUrl`] prints in place of a URL that carries a secret.
+pub const PRIVATE_URL_MARKER: &str = "<private feed url>";
+
+/// A feed URL as a log field: the URL itself only when [`LoggedUrl::is_loggable`]
+/// says so, otherwise [`PRIVATE_URL_MARKER`].
+///
+/// **The refusals logged the very URL they refused.** Turning a private feed
+/// away kept its token out of the cache and the PDS, then wrote it into the log
+/// line saying so. Logs go further than either: to the host's collector, to
+/// whoever reads an incident. The `reason` beside it already says why the URL
+/// was refused, and names only the rule, never the secret.
+pub struct LoggedUrl<'a>(pub &'a str);
+
+impl LoggedUrl<'_> {
+    /// Whether `url` may appear in a log as it is: it parses as an http(s) or
+    /// at:// URL, and the classifier calls it public.
+    ///
+    /// **Fails closed, unlike the classifier.** [`classify_feed_privacy`]
+    /// answers `Public` for a string it can't parse, because the add path
+    /// rejects those downstream. For a log that is the wrong way round: a
+    /// pasted `paid.example/feed.xml?token=…`, scheme forgotten, doesn't parse,
+    /// so it was classified public and logged in full. Anything that isn't
+    /// recognisably a public feed URL is redacted.
+    ///
+    /// An `at://` URI is left to the classifier, which checks it strictly and
+    /// fails closed on anything malformed. `url::Url` can't parse a real one:
+    /// it reads `did:plc:…` as a host and a port.
+    pub fn is_loggable(url: &str) -> bool {
+        let recognised = url.starts_with(crate::atproto::AT_URI_PREFIX)
+            || url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"));
+        recognised && !classify_feed_privacy(url).is_private()
+    }
+}
+
+impl std::fmt::Display for LoggedUrl<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if Self::is_loggable(self.0) {
+            f.write_str(self.0)
+        } else {
+            f.write_str(PRIVATE_URL_MARKER)
+        }
+    }
+}
+
 /// Classify whether a feed URL carries a secret credential in the URL itself.
 ///
 /// Returns [`FeedPrivacy::Private`] (with a reason) when the URL looks like it
@@ -2706,6 +2750,42 @@ fn attr(tag: &str, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **A private URL is logged as the marker; a public one as itself.** The
+    /// public half matters as much: a log that hid every URL would make every
+    /// feed failure undiagnosable.
+    #[test]
+    fn logged_url_hides_only_private_urls() {
+        let private = "https://paid.example/feed.xml?token=Zm9vYmFyc2VjcmV0dG9rZW4";
+        assert_eq!(LoggedUrl(private).to_string(), PRIVATE_URL_MARKER);
+        assert_eq!(
+            LoggedUrl("https://user:pass@example.com/feed").to_string(),
+            PRIVATE_URL_MARKER
+        );
+        let public = "https://example.com/feed.xml";
+        assert_eq!(LoggedUrl(public).to_string(), public);
+        let publication =
+            "at://did:plc:ohutz6x5acjmpuulp3x7wxxc/site.standard.publication/3lab2c4d5e6f7g8h";
+        assert_eq!(LoggedUrl(publication).to_string(), publication);
+    }
+
+    /// **A string that isn't recognisably a public feed URL is redacted.** The
+    /// classifier calls an unparseable string public; the logger mustn't, or a
+    /// tokened URL pasted without its scheme is logged in full.
+    #[test]
+    fn logged_url_fails_closed_on_what_it_cannot_parse() {
+        for unparseable in [
+            "paid.example/feed.xml?token=Zm9vYmFyc2VjcmV0dG9rZW4",
+            "not a url at all",
+            "ftp://paid.example/feed.xml",
+        ] {
+            assert_eq!(
+                LoggedUrl(unparseable).to_string(),
+                PRIVATE_URL_MARKER,
+                "{unparseable} was logged as it is"
+            );
+        }
+    }
 
     const RSS_SAMPLE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0">
