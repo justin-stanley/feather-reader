@@ -648,6 +648,45 @@ mod tests {
         );
     }
 
+    /// **Each source replaces only its own rows** (§3.6): the public listing
+    /// can't drop a private subscription, nor the space a public one.
+    #[tokio::test]
+    async fn each_source_replaces_only_its_own_sub_refs() {
+        use crate::store::{replace_private_sub_refs, replace_sub_refs, subscribed_feed_ids_of};
+        let pool = pool().await;
+        let did = "did:plc:u";
+        let public = public_row(&pool, "https://example.com/feed.xml").await;
+        let private = upsert_private_feed(&pool, &keys(), URL).await.unwrap();
+        replace_sub_refs(&pool, did, &[public]).await.unwrap();
+        replace_private_sub_refs(&pool, did, &[private])
+            .await
+            .unwrap();
+        assert_eq!(
+            subscribed_feed_ids_of(&pool, did, false).await.unwrap(),
+            vec![public]
+        );
+        assert_eq!(
+            subscribed_feed_ids_of(&pool, did, true).await.unwrap(),
+            vec![private]
+        );
+
+        replace_sub_refs(&pool, did, &[]).await.unwrap();
+        assert_eq!(
+            subscribed_feed_ids_of(&pool, did, true).await.unwrap(),
+            vec![private]
+        );
+        replace_sub_refs(&pool, did, &[public]).await.unwrap();
+        replace_private_sub_refs(&pool, did, &[]).await.unwrap();
+        assert_eq!(
+            subscribed_feed_ids_of(&pool, did, false).await.unwrap(),
+            vec![public]
+        );
+        assert!(subscribed_feed_ids_of(&pool, did, true)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
     /// The derived keys are not the session codec's key: a private URL doesn't
     /// open with the codec every session is sealed with.
     #[test]

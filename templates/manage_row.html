@@ -1,9 +1,11 @@
 <li class="manage-row">
   <span class="manage-row-meta">
     <span class="manage-row-title">{{ feed.title }}</span>
-    <span class="manage-row-url">{{ feed.url }}</span>
+    {#- A private feed's address is its secret; the row never shows it, and
+        its rename and unsubscribe go to the space, not these public forms. -#}
+    <span class="manage-row-url">{% if feed.private %}Private feed{% else %}{{ feed.url }}{% endif %}</span>
   </span>
-  {% if !feed.rkey.is_empty() %}
+  {% if !feed.rkey.is_empty() && !feed.private %}
     <details class="feed-menu">
       <summary class="btn-quiet">Rename</summary>
       <form method="post" action="/subscriptions/{{ feed.rkey }}/rename" class="inline-form feed-edit">
