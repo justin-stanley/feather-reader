@@ -130,7 +130,9 @@ impl SpaceRecord {
     /// Deserialize `value` into a typed lexicon record.
     pub fn parse<T: serde::de::DeserializeOwned>(&self) -> Result<T> {
         use anyhow::Context as _;
-        serde_json::from_value(self.value.clone())
+        // Borrowed: a listing of thousands is parsed record by record, and a
+        // clone each would hold every body twice.
+        T::deserialize(&self.value)
             .with_context(|| format!("deserializing space record {}", self.rkey))
     }
 }
@@ -203,20 +205,11 @@ pub(crate) fn is_record_not_found(err: &anyhow::Error) -> bool {
     matches!(rejection(err), Some((400 | 404, "RecordNotFound")))
 }
 
-/// A DID as atproto spells one: `did:<method>:<id>`, ASCII, no `/`.
+/// A DID this crate accepts anywhere else (`did:plc` or a bare `did:web`):
+/// one rule for every DID, so a space address can't carry one that the rest
+/// of the system would refuse.
 fn is_did(s: &str) -> bool {
-    let mut parts = s.splitn(3, ':');
-    let (Some("did"), Some(method), Some(id)) = (parts.next(), parts.next(), parts.next()) else {
-        return false;
-    };
-    s.len() <= 2048
-        && !method.is_empty()
-        && method.chars().all(|c| c.is_ascii_lowercase())
-        && !id.is_empty()
-        && !id.ends_with(':')
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '%' | '-'))
+    crate::oauth::identity::is_atproto_did(s)
 }
 
 /// An NSID: at least three dot-separated ASCII segments, no `/`.
