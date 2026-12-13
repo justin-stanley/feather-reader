@@ -464,7 +464,7 @@ impl Repo<'_> {
     // into a space through `Repo`.
 
     dispatch! {
-        /// Whether the PDS supports spaces, asked with a base session (§3.2).
+        /// Whether the PDS supports spaces, with or without a grant (§3.2).
         space_support() -> oauth::space::Support,
         rust: space_support
     }
