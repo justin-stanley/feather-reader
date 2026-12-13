@@ -151,12 +151,12 @@ pub enum SpaceCreated {
     AlreadyExisted,
 }
 
-/// Whether this account's PDS supports spaces, as far as a base session can
-/// tell (§3.2).
+/// Whether this account's PDS supports spaces, as `listSpaces` tells (§3.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Support {
-    /// `listSpaces` refused the base session with 403 `ScopeMissingError`: the
-    /// endpoint exists and wants the grant. The opt-in is offered.
+    /// The endpoint is there. Either it refused a base session with 403
+    /// `ScopeMissingError` (it exists and wants the grant: the opt-in is
+    /// offered), or it answered a granted session with a parsed listing.
     Supported,
     /// Any other answer, or none. A PDS without spaces was never observed, so
     /// no other answer is trusted to mean either "yes" or "no", and the opt-in
@@ -165,12 +165,16 @@ pub enum Support {
 }
 
 impl Support {
-    /// Classify the outcome of `listSpaces` made with a session that has **no**
-    /// space grant.
-    pub fn from_base_session_probe<T>(outcome: &Result<T>) -> Self {
+    /// Classify the outcome of `listSpaces`, with or without a space grant.
+    ///
+    /// `Ok` means a parsed `spaces` listing came back, which only a PDS with
+    /// the endpoint produces; a granted session gets one (spike round b), so
+    /// it must read as supported, not unknown.
+    pub fn from_list_spaces<T>(outcome: &Result<T>) -> Self {
         match outcome {
+            Ok(_) => Support::Supported,
             Err(err) if needs_reauthorization(err) => Support::Supported,
-            _ => Support::Unknown,
+            Err(_) => Support::Unknown,
         }
     }
 }
@@ -326,17 +330,17 @@ mod tests {
         )));
     }
 
-    /// Only the observed "the endpoint wants the grant" answer offers the
-    /// opt-in. A 200 to a base session, a 404, an auth failure or a transport
-    /// error are all "unknown".
+    /// Only the two observed answers read as supported: the refusal a base
+    /// session gets, and the listing a granted one gets. A 404, another
+    /// refusal, an auth failure or a transport error are all "unknown".
     #[test]
-    fn only_a_403_scope_missing_reads_as_supported() {
-        let probe = |r: Result<()>| Support::from_base_session_probe(&r);
+    fn only_a_listing_or_a_403_scope_missing_reads_as_supported() {
+        let probe = |r: Result<()>| Support::from_list_spaces(&r);
         assert_eq!(
             probe(Err(xrpc(403, "ScopeMissingError"))),
             Support::Supported
         );
-        assert_eq!(probe(Ok(())), Support::Unknown);
+        assert_eq!(probe(Ok(())), Support::Supported);
         assert_eq!(probe(Err(xrpc(404, "XRPCNotSupported"))), Support::Unknown);
         assert_eq!(probe(Err(xrpc(400, "InvalidRequest"))), Support::Unknown);
         assert_eq!(probe(Err(xrpc(401, "AuthMissing"))), Support::Unknown);

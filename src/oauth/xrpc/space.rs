@@ -26,12 +26,11 @@ use crate::oauth::space::{
 const SPACE_PAGE_LIMIT: u32 = 100;
 
 impl Repo<'_> {
-    /// Whether this PDS supports spaces, asked with a session that has no
-    /// space grant. See [`Support`]: only a 403 `ScopeMissingError` is
-    /// "supported". Never an error for what the PDS answered; an `Err` would be
-    /// a local failure.
+    /// Whether this PDS supports spaces, with or without a space grant. See
+    /// [`Support`]: a listing, or a base session's 403 `ScopeMissingError`, is
+    /// "supported". Never an error for what the PDS answered.
     pub async fn space_support(&self) -> Result<Support> {
-        Ok(Support::from_base_session_probe(&self.space_list().await))
+        Ok(Support::from_list_spaces(&self.space_list().await))
     }
 
     /// The account's spaces of the private-feeds type.
@@ -426,6 +425,8 @@ mod tests {
         next_rkey: u32,
         /// Answer every space call 403 `ScopeMissingError`, as without a grant.
         scope_missing: bool,
+        /// Answer every space call as a PDS without the endpoint would.
+        no_endpoint: bool,
         /// Replaces the stateful `listRecords`.
         listing: Option<Listing>,
         /// Answer writes with this `uri` instead of the record's own.
@@ -451,6 +452,9 @@ mod tests {
             let err = |s: u16, e: &str| (s, json!({ "error": e, "message": e }));
             if self.scope_missing {
                 return err(403, "ScopeMissingError");
+            }
+            if self.no_endpoint {
+                return err(404, "XRPCNotSupported");
             }
             let text = |v: &Value| v.as_str().unwrap().to_string();
             match nsid {
@@ -760,11 +764,23 @@ mod tests {
         assert!(needs_reauthorization(&err), "{err:#}");
     }
 
-    /// With the grant, `listSpaces` answers 200, which is not the base-session
-    /// signal: support is only ever read from the refusal.
+    /// **An account that already opted in reads as supported.** With the
+    /// grant, `listSpaces` answers 200 with a listing (round b); reading that
+    /// as "unknown" would hide private feeds from the users who have them.
     #[tokio::test]
-    async fn only_the_refusal_reads_as_supported() {
+    async fn a_granted_session_reads_as_supported() {
         let h = Harness::new(Fake::default()).await;
+        assert_eq!(h.repo().space_support().await.unwrap(), Support::Supported);
+    }
+
+    /// A PDS without the endpoint is not "supported", whatever it answers.
+    #[tokio::test]
+    async fn no_endpoint_reads_as_unknown() {
+        let h = Harness::new(Fake {
+            no_endpoint: true,
+            ..Fake::default()
+        })
+        .await;
         assert_eq!(h.repo().space_support().await.unwrap(), Support::Unknown);
     }
 
