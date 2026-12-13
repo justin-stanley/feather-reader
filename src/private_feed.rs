@@ -185,6 +185,35 @@ pub async fn upsert_private_feed(
         .context("a row holds this stand-in but isn't the private row for it")
 }
 
+/// The private row for `url`, made if it isn't there: [`upsert_private_feed`]
+/// for a sync that runs on every page load. A row already there costs one
+/// read, with no seal or write; a row only exists once its URL passed the
+/// checks there.
+pub async fn private_feed_row(
+    pool: &SqlitePool,
+    keys: &PrivateUrlKeys,
+    url: &str,
+) -> Result<crate::store::Feed> {
+    let url_key = keys.url_key(url);
+    let found = sqlx::query_as::<_, crate::store::Feed>(
+        "SELECT * FROM feeds WHERE url = ?1 AND private = 1 AND url_key = ?2",
+    )
+    .bind(stand_in(&url_key))
+    .bind(&url_key)
+    .fetch_optional(pool)
+    .await
+    .context("looking up a private feed row")?;
+    if let Some(feed) = found {
+        return Ok(feed);
+    }
+    let id = upsert_private_feed(pool, keys, url).await?;
+    sqlx::query_as::<_, crate::store::Feed>("SELECT * FROM feeds WHERE id = ?1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .context("reading a private feed row back")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

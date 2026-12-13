@@ -2179,7 +2179,10 @@ impl ResolvedSub {
     fn key(&self) -> String {
         match (&self.feed, self.private) {
             (Some(f), true) => format!("{PRIVATE_FEED_KEY_PREFIX}{}", f.id),
-            _ => self.sub.url.clone(),
+            // Without its row a private feed has no key but the secret, so it
+            // gets one naming no feed. Fail closed, whatever builds it.
+            (None, true) => PRIVATE_FEED_KEY_PREFIX.to_string(),
+            (_, false) => self.sub.url.clone(),
         }
     }
 
@@ -2225,7 +2228,29 @@ fn subscriptions_alert(err: &anyhow::Error) -> String {
 
 /// [`resolve_subscriptions`], plus the alert to show when the list shown is the
 /// cached one because the PDS listing failed.
+///
+/// The public repo and the private-feeds space are read side by side and
+/// applied each on its own (§3.6): one source failing leaves its own rows as
+/// they were and never undoes the other.
 async fn resolve_subscriptions_noting(
+    state: &AppState,
+    did: &str,
+) -> (Vec<ResolvedSub>, Option<String>) {
+    let ((mut out, public_alert), (private, private_alert)) = tokio::join!(
+        resolve_public_subscriptions(state, did),
+        resolve_private_subscriptions(state, did),
+    );
+    out.extend(private);
+    let alert = match (public_alert, private_alert) {
+        (Some(public), Some(private)) => Some(format!("{public} {private}")),
+        (public, private) => public.or(private),
+    };
+    (out, alert)
+}
+
+/// The public half of [`resolve_subscriptions_noting`]: the repo's
+/// subscription records, as `feeds` rows and `private = 0` `sub_ref`s.
+async fn resolve_public_subscriptions(
     state: &AppState,
     did: &str,
 ) -> (Vec<ResolvedSub>, Option<String>) {
@@ -2235,7 +2260,7 @@ async fn resolve_subscriptions_noting(
         Err(err) => {
             let alert = subscriptions_alert(&err);
             warn!(%err, %did, "could not list PDS subscriptions; showing this DID's cached subscriptions only");
-            return (cached_subscriptions(state, did).await, Some(alert));
+            return (cached_subscriptions(state, did, false).await, Some(alert));
         }
     };
 
@@ -2336,17 +2361,13 @@ async fn resolve_subscriptions_noting(
         Shrink::Unreadable(err) => Some(subscriptions_alert(&err)),
     };
     if let Some(alert) = refused {
-        return (cached_subscriptions(state, did).await, Some(alert));
+        return (cached_subscriptions(state, did, false).await, Some(alert));
     }
     // Mirror the caller's resolved subscription set into `sub_ref`, so every
     // scoped entry/feed read + read/star mutation authorizes against exactly
     // the feeds this DID follows right now. This is THE per-DID isolation hook.
     sync_sub_refs(pool, did, &out).await;
-    // The private source, applied on its own (§3.6): its failure leaves the
-    // private rows as they were and says so, and never undoes the public half.
-    let (private, private_alert) = resolve_private_subscriptions(state, did).await;
-    out.extend(private);
-    (out, private_alert)
+    (out, None)
 }
 
 /// The private half of the sync (§3.6): this reader's subscriptions in their
@@ -2356,15 +2377,16 @@ async fn resolve_subscriptions_noting(
 /// the last-known private rows are shown (they stop being polled with the
 /// flag off), with an alert if the grant was lost.
 ///
-/// **A listing that can't be applied changes nothing**: it fails, or shrinks
-/// by [`SUB_REF_SHRINK_CORROBORATE`] or more and doesn't read the same twice.
-/// Then the private rows stay as they were.
+/// **A listing that can't be applied changes nothing**: it fails, holds a
+/// record that can't be read or cached, or shrinks by
+/// [`SUB_REF_SHRINK_CORROBORATE`] or more and doesn't read the same twice.
+/// Then the private rows stay as they were, and the reader is told why.
 async fn resolve_private_subscriptions(
     state: &AppState,
     did: &str,
 ) -> (Vec<ResolvedSub>, Option<String>) {
     use crate::lexicon::nsid;
-    let cached = || async { cached_private_subscriptions(state, did).await };
+    let cached = || async { cached_subscriptions(state, did, true).await };
     let (Some(runtime), Some(keys)) = (
         state
             .oauth
@@ -2374,24 +2396,6 @@ async fn resolve_private_subscriptions(
     ) else {
         return (cached().await, None);
     };
-    let granted = crate::oauth::store::get_session(&state.db, &runtime.codec, did)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|s| crate::oauth::scope::SpaceGrant::parse(&s.granted_scope, did))
-        .is_some();
-    if !granted {
-        let rows = cached().await;
-        let alert = (!rows.is_empty()).then(|| {
-            "Your private feeds need re-enabling: FeatherReader no longer has \
-             permission to read them. Turn private feeds on again in Manage."
-                .to_string()
-        });
-        return (rows, alert);
-    }
-    let Ok(space) = crate::oauth::space::SpaceRef::personal(did) else {
-        return (cached().await, None);
-    };
     let unrefreshed = || {
         Some(
             "Your private feeds couldn't be refreshed just now. Showing your \
@@ -2399,55 +2403,91 @@ async fn resolve_private_subscriptions(
                 .to_string(),
         )
     };
+    let session = match crate::oauth::store::get_session(&state.db, &runtime.codec, did).await {
+        Ok(session) => session,
+        // An unreadable store says nothing about the grant: an outage, not a
+        // reason to send the reader through consent again.
+        Err(err) => {
+            warn!(%err, %did, "could not read the session for the private sync; keeping the last-known private feeds");
+            return (cached().await, unrefreshed());
+        }
+    };
+    let granted = session
+        .and_then(|s| crate::oauth::scope::SpaceGrant::parse(&s.granted_scope, did))
+        .is_some();
+    if !granted {
+        let rows = cached().await;
+        let alert = (!rows.is_empty()).then(regrant_alert);
+        return (rows, alert);
+    }
+    let Ok(space) = crate::oauth::space::SpaceRef::personal(did) else {
+        return (cached().await, None);
+    };
     let repo = state.repo();
     let records = match repo
         .space_list_records(did, &space, nsid::SUBSCRIPTION)
         .await
     {
         Ok(records) => records,
-        // No space at all (not on, or turned off elsewhere) is an empty
-        // private list, not an outage.
-        Err(_) if !space_exists(state, did, &space).await => Vec::new(),
+        // Every failure keeps the private rows; only what the reader is told
+        // differs.
         Err(err) => {
-            warn!(%err, %did, "could not list private subscriptions; keeping the last-known ones");
-            return (cached().await, unrefreshed());
+            let rows = cached().await;
+            let alert = if crate::oauth::space::needs_reauthorization(&err) {
+                // The server no longer honours the grant.
+                (!rows.is_empty()).then(regrant_alert)
+            } else if !space_exists(state, did, &space).await {
+                // No space (turned off elsewhere, or never made) isn't an
+                // empty list either: applying one would clear the private
+                // `sub_ref`s that turning private feeds off reads to find what
+                // to forget (§3.2). They stay for /manage to remove.
+                (!rows.is_empty()).then(|| {
+                    "Your private-feeds space is gone, so your private feeds weren't \
+                     refreshed. Remove what's left of them in Manage."
+                        .to_string()
+                })
+            } else {
+                warn!(%err, %did, "could not list private subscriptions; keeping the last-known ones");
+                unrefreshed()
+            };
+            return (rows, alert);
         }
     };
 
     let mut out = Vec::with_capacity(records.len());
+    let mut unreadable = 0usize;
     for record in &records {
-        let sub: Subscription = match record.parse() {
-            Ok(sub) => sub,
-            Err(err) => {
-                warn!(%err, %did, rkey = %record.rkey, "skipping an unparseable private subscription");
-                continue;
-            }
-        };
-        let feed_id = match crate::private_feed::upsert_private_feed(&state.db, &keys, &sub.url)
-            .await
-        {
-            Ok(id) => id,
-            Err(err) => {
-                // Named by rkey, never by URL: it's the secret.
-                warn!(%err, %did, rkey = %record.rkey, "could not cache a private subscription");
-                continue;
-            }
-        };
-        let feed = sqlx::query_as::<_, store::Feed>("SELECT * FROM feeds WHERE id = ?1")
-            .bind(feed_id)
-            .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten();
-        if feed.is_none() {
+        // Named by rkey, never by URL or a parse error (which can quote the
+        // value): the URL is the secret.
+        let Ok(sub) = record.parse::<Subscription>() else {
+            warn!(%did, rkey = %record.rkey, "an unparseable private subscription");
+            unreadable += 1;
             continue;
+        };
+        match crate::private_feed::private_feed_row(&state.db, &keys, &sub.url).await {
+            Ok(feed) => out.push(ResolvedSub {
+                rkey: record.rkey.clone(),
+                sub,
+                feed: Some(feed),
+                private: true,
+            }),
+            Err(err) => {
+                warn!(%err, %did, rkey = %record.rkey, "could not cache a private subscription");
+                unreadable += 1;
+            }
         }
-        out.push(ResolvedSub {
-            rkey: record.rkey.clone(),
-            sub,
-            feed,
-            private: true,
-        });
+    }
+    // **A record that can't be read or cached refuses the listing** (#177),
+    // as the public walk does: skipping it would drop that subscription, and
+    // the read-twice check below can't catch a drop it didn't see happen.
+    if unreadable > 0 {
+        return (
+            cached().await,
+            Some(format!(
+                "{unreadable} of your private feeds couldn't be read, so they weren't \
+                 refreshed. Showing your last-known private feeds; nothing was removed."
+            )),
+        );
     }
 
     // **A mass drop is read twice before it is believed** (#203), within
@@ -2488,8 +2528,15 @@ async fn resolve_private_subscriptions(
     (out, None)
 }
 
-/// Whether `did`'s personal space is there, for telling "no space" (an empty
-/// private list) from "couldn't list it" (an outage). An unreadable answer is
+/// What a reader whose grant was lost, here or at the server, is told.
+fn regrant_alert() -> String {
+    "Your private feeds need re-enabling: FeatherReader no longer has \
+     permission to read them. Turn private feeds on again in Manage."
+        .to_string()
+}
+
+/// Whether `did`'s personal space is there, for telling "no space" from
+/// "couldn't list it" (an outage). An unreadable answer is
 /// "there": the outage branch keeps everything as it was.
 async fn space_exists(state: &AppState, did: &str, space: &crate::oauth::space::SpaceRef) -> bool {
     match state.repo().space_list(did).await {
@@ -2583,10 +2630,10 @@ async fn shrink_is_corroborated(state: &AppState, did: &str, resolved: &[Resolve
     }
 }
 
-/// The fail-closed answer when the PDS listing cannot be applied: `did`'s OWN
-/// last-known subscriptions, from its `sub_ref` projection, which is left
-/// untouched.
-async fn cached_subscriptions(state: &AppState, did: &str) -> Vec<ResolvedSub> {
+/// The fail-closed answer when one source's listing cannot be applied:
+/// `did`'s OWN last-known subscriptions from that source (`private` or not),
+/// from its `sub_ref` projection, which is left untouched.
+async fn cached_subscriptions(state: &AppState, did: &str, private: bool) -> Vec<ResolvedSub> {
     let pool = &state.db;
     // Fail CLOSED: the PDS is the source of truth for what this DID
     // follows. When it is unreachable, or its answer is not trusted, we
@@ -2610,6 +2657,7 @@ async fn cached_subscriptions(state: &AppState, did: &str) -> Vec<ResolvedSub> {
     let keys = crate::private_feed::PrivateUrlKeys::from_config(&state.config);
     feeds
         .into_iter()
+        .filter(|f| f.private == private)
         .map(|f| cached_resolved(f, keys.as_ref()))
         .collect()
 }
@@ -2636,19 +2684,6 @@ fn cached_resolved(
         private: f.private,
         feed: Some(f),
     }
-}
-
-/// The private half of [`cached_subscriptions`]: what the space listing
-/// would have replaced, kept as it was.
-async fn cached_private_subscriptions(state: &AppState, did: &str) -> Vec<ResolvedSub> {
-    let keys = crate::private_feed::PrivateUrlKeys::from_config(&state.config);
-    store::feeds_for_did(&state.db, did)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|f| f.private)
-        .map(|f| cached_resolved(f, keys.as_ref()))
-        .collect()
 }
 
 /// Refresh the `sub_ref` projection for `did` to exactly the feed ids present
@@ -2895,7 +2930,10 @@ async fn index(
                         continue;
                     }
                     if let Some(feed_url) = item.feed_url.as_deref() {
-                        if subs.iter().any(|s| s.sub.url == feed_url) {
+                        if let Some(s) = subs.iter().find(|s| s.sub.url == feed_url) {
+                            // The row's own URL: a private feed's row holds the
+                            // stand-in, never the URL matched here.
+                            let due_url = s.feed.as_ref().map_or(feed_url, |f| f.url.as_str());
                             // Bounded to one nudge per feed per poll interval —
                             // see `mark_feed_due`. Unbounded, a reload loop here
                             // becomes outbound amplification.
@@ -2904,9 +2942,10 @@ async fn index(
                                     .unwrap_or_else(|_| jiff::SignedDuration::from_hours(1)))
                             .rfc3339_secs();
                             if let Err(err) =
-                                store::mark_feed_due(pool, feed_url, &stale_before).await
+                                store::mark_feed_due(pool, due_url, &stale_before).await
                             {
-                                tracing::debug!(%err, %feed_url, "could not nudge a feed for a saved article");
+                                // By rkey: the feed URL may be a private one.
+                                tracing::debug!(%err, %rkey, "could not nudge a feed for a saved article");
                             }
                         }
                     }
@@ -13599,6 +13638,113 @@ mod tests {
             .unwrap()
             .iter()
             .all(|c| !c.nsid.starts_with("com.atproto.space.")));
+    }
+
+    /// A PDS with an empty public repo whose space answers `listRecords` with
+    /// `answer` and `listSpaces` with `spaces`.
+    async fn answering_space_pds(
+        answer: (u16, serde_json::Value),
+        spaces: serde_json::Value,
+    ) -> (String, XrpcLog) {
+        spawn_pds(move |call| match call.nsid.as_str() {
+            "com.atproto.repo.listRecords" => (200, serde_json::json!({ "records": [] })),
+            "com.atproto.space.listRecords" => answer.clone(),
+            "com.atproto.space.listSpaces" => (200, spaces.clone()),
+            other => panic!("unexpected call to {other}"),
+        })
+        .await
+    }
+
+    /// **A space that's gone keeps the private rows** for /manage to remove:
+    /// read as an empty list, it would clear the `sub_ref`s that turning
+    /// private feeds off reads to find what to forget. One listing, no
+    /// second read.
+    #[tokio::test]
+    async fn a_gone_space_keeps_the_private_rows_for_manage() {
+        let (pds, log) = answering_space_pds(
+            (400, serde_json::json!({ "error": "SpaceNotFound" })),
+            serde_json::json!({ "spaces": [] }),
+        )
+        .await;
+        let state = pf_state(&pds, true).await;
+        grant(&state, PF_DID, &granted_with_space(PF_DID)).await;
+        let feed_id = private_sub(&state).await;
+        let (_, html) = page_at(&state, "/").await;
+        assert_eq!(
+            private_ids(&state).await,
+            vec![feed_id],
+            "the rows were cleared"
+        );
+        assert!(html.contains("space is gone"), "{html}");
+        let listings = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.nsid == "com.atproto.space.listRecords")
+            .count();
+        assert_eq!(listings, 1);
+    }
+
+    /// **A private record that can't be read refuses the listing** (#177),
+    /// rather than dropping the subscription it was.
+    #[tokio::test]
+    async fn an_unreadable_private_record_refuses_the_listing() {
+        let (pds, _) = answering_space_pds(
+            (
+                200,
+                serde_json::json!({ "records": [{
+                    "collection": lexicon::nsid::SUBSCRIPTION,
+                    "rkey": "bad",
+                    "cid": "b",
+                    "value": { "$type": lexicon::nsid::SUBSCRIPTION, "url": 7 },
+                }] }),
+            ),
+            personal_space_listing(),
+        )
+        .await;
+        let state = pf_state(&pds, true).await;
+        grant(&state, PF_DID, &granted_with_space(PF_DID)).await;
+        let feed_id = private_sub(&state).await;
+        let (_, html) = page_at(&state, "/").await;
+        assert_eq!(
+            private_ids(&state).await,
+            vec![feed_id],
+            "the row was dropped"
+        );
+        assert!(html.contains("1 of your private feeds couldn"), "{html}");
+    }
+
+    /// **A grant the server no longer honours asks for re-enabling**, not
+    /// "couldn't be refreshed", and keeps the rows.
+    #[tokio::test]
+    async fn a_grant_the_server_refuses_asks_for_re_enabling() {
+        let (pds, _) = answering_space_pds(
+            (
+                403,
+                serde_json::json!({ "error": "ScopeMissingError", "message": "Missing required scope" }),
+            ),
+            personal_space_listing(),
+        )
+        .await;
+        let state = pf_state(&pds, true).await;
+        grant(&state, PF_DID, &granted_with_space(PF_DID)).await;
+        let feed_id = private_sub(&state).await;
+        let (_, html) = page_at(&state, "/").await;
+        assert_eq!(private_ids(&state).await, vec![feed_id]);
+        assert!(html.contains("need re-enabling"), "{html}");
+    }
+
+    /// **A private feed without its row has no key that is its secret**:
+    /// `key()` fails closed, whatever builds one.
+    #[test]
+    fn a_private_sub_without_its_row_is_not_keyed_by_its_url() {
+        let s = ResolvedSub {
+            rkey: "r".into(),
+            sub: Subscription::new(PF_SECRET_URL.to_string(), now_rfc3339()),
+            feed: None,
+            private: true,
+        };
+        assert!(!s.key().contains("s3cr3t"), "{}", s.key());
     }
 
     // ── #290: `saved.entryId` follows the item-id rule ───────────────────────
