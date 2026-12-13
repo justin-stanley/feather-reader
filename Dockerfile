@@ -32,7 +32,7 @@
 # ---------------------------------------------------------------------------
 # Stage 1 — Rust builder: compile the `featherreader` binary.
 # ---------------------------------------------------------------------------
-FROM rust:1.99-bookworm@sha256:9181b56c2a21ab1d5e73cffe04fc762426d30aa7fac3c91141dd033f49a7fc8b AS rust-build
+FROM rust:1.100-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS rust-build
 
 # PART C toggle: when ENABLE_SBOM=1 the binary is built with `cargo auditable`,
 # which embeds the exact dependency graph into the ELF so `cargo audit bin` (and
@@ -69,12 +69,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # ---------------------------------------------------------------------------
 # Stage 2 — Caddy binary source (static CGO_ENABLED=0 Go binary; libc-agnostic).
 # ---------------------------------------------------------------------------
-FROM caddy:2.11.7-alpine@sha256:eb4d35b7452d1ab6171fbdbe8d9275b2301dad6dad92115d91e19fb9b24d510f AS caddy-src
+FROM caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0 AS caddy-src
 
 # ---------------------------------------------------------------------------
 # Stage 3 — Runtime: debian:bookworm-slim (glibc, matching the builder).
 # ---------------------------------------------------------------------------
-FROM debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3 AS runtime
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 
 # tini for correct PID1 semantics (zombie reaping + signal forwarding);
 # ca-certificates for outbound HTTPS (feed fetch + atproto — rustls ships its own
