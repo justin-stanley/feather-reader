@@ -139,6 +139,44 @@ impl PrivateSubscription {
     }
 }
 
+impl sealed::Sealed for PrivateReadState {}
+impl SpaceRecord for PrivateReadState {}
+
+/// A [`ReadState`] for the reader's private-feeds space: the one read state
+/// the space writers take.
+///
+/// Built only under a grant that covers read state, and never for a stand-in
+/// (`private:<url_key>`), which no other reader could match to its feed. Its
+/// `feedUrl` is the secret, so it has no `Debug`.
+///
+/// ```compile_fail,E0423
+/// use feather_reader::lexicon::ReadState;
+/// use feather_reader::vetted::PrivateReadState;
+///
+/// let record = ReadState::new("https://example.com/feed.xml?token=x", None, "2026-01-01T00:00:00Z");
+/// let private = PrivateReadState(record);
+/// ```
+#[derive(Serialize, Clone)]
+#[serde(transparent)]
+pub struct PrivateReadState(ReadState);
+
+impl PrivateReadState {
+    /// `record`, for the space `grant` lets this reader write read state to.
+    pub fn new(grant: &crate::oauth::scope::SpaceGrant, record: ReadState) -> Result<Self> {
+        if !grant.covers(crate::lexicon::nsid::READ_STATE) {
+            bail!("the space grant doesn't cover read state");
+        }
+        if crate::private_feed::is_stand_in(&record.feed_url) {
+            bail!("a read-state record names a stand-in, not its feed");
+        }
+        Ok(Self(record))
+    }
+
+    pub fn record(&self) -> &ReadState {
+        &self.0
+    }
+}
+
 /// Arbitrary JSON for `examples/oauth_spike.rs`, which round-trips a record
 /// through a scratch collection to prove the OAuth write path works.
 ///

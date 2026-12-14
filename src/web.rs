@@ -4297,29 +4297,10 @@ async fn publication_url_from_paste(state: &AppState, input: &str) -> Result<Str
     Ok(url)
 }
 
-/// What a private write needs (§3.4): the flag on, the keys configured, and a
-/// grant that covers subscriptions. Without it a private feed is refused as it
-/// always was.
-struct PrivateWrites {
-    grant: crate::oauth::scope::SpaceGrant,
-    keys: crate::private_feed::PrivateUrlKeys,
-    space: crate::oauth::space::SpaceRef,
-}
+use crate::private_feed::PrivateWrites;
 
 async fn private_writes(state: &AppState, did: &str) -> Option<PrivateWrites> {
-    let runtime = state
-        .oauth
-        .as_deref()
-        .filter(|_| state.config.private_feeds)?;
-    let keys = crate::private_feed::PrivateUrlKeys::from_config(&state.config)?;
-    let session = crate::oauth::store::get_session(&state.db, &runtime.codec, did)
-        .await
-        .ok()
-        .flatten()?;
-    let grant = crate::oauth::scope::SpaceGrant::parse(&session.granted_scope, did)
-        .filter(|g| g.covers(lexicon::nsid::SUBSCRIPTION))?;
-    let space = crate::oauth::space::SpaceRef::personal(did).ok()?;
-    Some(PrivateWrites { grant, keys, space })
+    PrivateWrites::of(state, did).await
 }
 
 /// Shown when a private write couldn't be made: nothing was added or changed.
@@ -14549,6 +14530,188 @@ mod tests {
                 .is_none_or(|f| f.is_null()),
             "{created:?}"
         );
+    }
+
+    // ── private feeds: read state goes to the space (§3.4, PR 5c) ──────────
+
+    /// A PDS whose space holds `held` readState records and accepts every
+    /// `putRecord`; its public repo is empty.
+    async fn read_state_space_pds(held: Vec<serde_json::Value>) -> (String, XrpcLog) {
+        let space = format!("at:space/{PF_DID}/community.lexicon.rss.library/self");
+        spawn_pds(move |call| {
+            let reply = match call.nsid.as_str() {
+                "com.atproto.repo.listRecords" => serde_json::json!({ "records": [] }),
+                "com.atproto.space.listRecords" => {
+                    let records = if call.query.get("collection").map(String::as_str)
+                        == Some(lexicon::nsid::READ_STATE)
+                    {
+                        held.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    serde_json::json!({ "records": records })
+                }
+                "com.atproto.space.putRecord" => serde_json::json!({
+                    "uri": format!(
+                        "{space}/{PF_DID}/{}/{}",
+                        call.body["collection"].as_str().unwrap_or_default(),
+                        call.body["rkey"].as_str().unwrap_or_default()
+                    ),
+                    "cid": "r",
+                }),
+                "com.atproto.space.listSpaces" => personal_space_listing(),
+                other => panic!("unexpected call to {other}"),
+            };
+            (200, reply)
+        })
+        .await
+    }
+
+    /// An entry `guid` in the private feed `feed_id`, marked read by
+    /// [`PF_DID`]. Returns its row id.
+    async fn read_private_entry(state: &AppState, feed_id: i64, guid: &str) -> i64 {
+        store::insert_entries(
+            &state.db,
+            feed_id,
+            &[store::NewEntry {
+                guid: guid.into(),
+                ..Default::default()
+            }],
+            100,
+        )
+        .await
+        .unwrap();
+        let id: i64 = sqlx::query_scalar("SELECT id FROM entries WHERE feed_id = ?1 AND guid = ?2")
+            .bind(feed_id)
+            .bind(guid)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        assert!(store::mark_read(&state.db, PF_DID, id, true).await.unwrap());
+        id
+    }
+
+    /// Whether [`PF_DID`]'s cursor on the private feed `feed_id` is dirty.
+    async fn private_cursor_dirty(state: &AppState, feed_id: i64) -> bool {
+        sqlx::query_scalar(
+            "SELECT c.dirty FROM read_cursor c JOIN feeds f ON f.url = c.feed_url \
+             WHERE c.did = ?1 AND f.id = ?2",
+        )
+        .bind(PF_DID)
+        .bind(feed_id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap()
+    }
+
+    /// **A private feed's read state goes to the space, with the real URL**:
+    /// one `putRecord` naming the feed as other readers know it (not the
+    /// stand-in), no public write, and the cursor settled.
+    #[tokio::test]
+    async fn a_private_feeds_read_state_goes_to_the_space() {
+        let (pds, log) = read_state_space_pds(Vec::new()).await;
+        let state = pf_state(&pds, true).await;
+        grant(&state, PF_DID, &granted_with_space(PF_DID)).await;
+        let feed_id = private_sub(&state).await;
+        read_private_entry(&state, feed_id, "item-1").await;
+
+        let (flushed, logs) = logs_of(crate::readstate::flush_did(&state, PF_DID)).await;
+        flushed.expect("flush");
+
+        let put = bodies_of(&log, "com.atproto.space.putRecord");
+        assert_eq!(put.len(), 1, "{put:?}");
+        assert_eq!(put[0]["collection"], lexicon::nsid::READ_STATE);
+        assert_eq!(put[0]["record"]["feedUrl"], PF_SECRET_URL);
+        assert_eq!(put[0]["record"]["readIds"], serde_json::json!(["item-1"]));
+        assert_eq!(
+            put[0]["rkey"],
+            crate::readstate::read_state_rkey(PF_SECRET_URL)
+        );
+        assert!(public_writes(&log).is_empty(), "{:?}", public_writes(&log));
+        assert!(!private_cursor_dirty(&state, feed_id).await);
+        assert!(!logs.contains("s3cr3t"), "the token reached the logs");
+        assert!(
+            !logs.contains(&crate::readstate::read_state_rkey(PF_SECRET_URL)),
+            "the rkey, a hash of the URL, reached the logs"
+        );
+    }
+
+    /// **Reads made elsewhere survive the write** (#246, in the space): the
+    /// space's record for the feed is merged in under the stand-in, its read
+    /// is imported here, carried into the record written, and written over
+    /// its own key rather than a second record.
+    #[tokio::test]
+    async fn a_private_flush_merges_what_the_space_holds() {
+        let mut theirs = lexicon::ReadState::new(PF_SECRET_URL, None, "2026-12-01T00:00:00Z");
+        theirs.read_ids = vec!["item-elsewhere".into()];
+        theirs.id_type = Some(lexicon::ReadState::ID_TYPE_GUID.into());
+        let held = serde_json::json!({
+            "collection": lexicon::nsid::READ_STATE,
+            "rkey": "3kotherclient",
+            "cid": "o",
+            "value": serde_json::to_value(&theirs).unwrap(),
+        });
+        let (pds, log) = read_state_space_pds(vec![held]).await;
+        let state = pf_state(&pds, true).await;
+        grant(&state, PF_DID, &granted_with_space(PF_DID)).await;
+        let feed_id = private_sub(&state).await;
+        store::insert_entries(
+            &state.db,
+            feed_id,
+            &[store::NewEntry {
+                guid: "item-elsewhere".into(),
+                ..Default::default()
+            }],
+            100,
+        )
+        .await
+        .unwrap();
+        read_private_entry(&state, feed_id, "item-here").await;
+
+        crate::readstate::flush_did(&state, PF_DID)
+            .await
+            .expect("flush");
+
+        let put = bodies_of(&log, "com.atproto.space.putRecord");
+        assert_eq!(put.len(), 1, "{put:?}");
+        assert_eq!(put[0]["rkey"], "3kotherclient", "a second record");
+        let read: Vec<String> =
+            serde_json::from_value(put[0]["record"]["readIds"].clone()).unwrap();
+        assert!(
+            read.contains(&"item-elsewhere".to_string()) && read.contains(&"item-here".to_string()),
+            "{read:?}"
+        );
+        let imported: bool = sqlx::query_scalar(
+            "SELECT es.read FROM entry_state es JOIN entries e ON e.id = es.entry_id \
+             WHERE es.did = ?1 AND e.guid = 'item-elsewhere'",
+        )
+        .bind(PF_DID)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert!(imported, "the read made elsewhere wasn't imported");
+    }
+
+    /// **Without a grant a private feed's read state stays local**: no space
+    /// call, no public write, the cursor dirty for when there is one.
+    #[tokio::test]
+    async fn without_a_grant_a_private_feeds_read_state_stays_local() {
+        let (pds, log) = read_state_space_pds(Vec::new()).await;
+        let state = pf_state(&pds, true).await;
+        let feed_id = private_sub(&state).await;
+        read_private_entry(&state, feed_id, "item-1").await;
+
+        crate::readstate::flush_did(&state, PF_DID)
+            .await
+            .expect("flush");
+
+        assert!(bodies_of(&log, "com.atproto.space.putRecord").is_empty());
+        let public = public_writes(&log);
+        assert!(
+            public.iter().all(|b| !b.to_string().contains("s3cr3t")),
+            "{public:?}"
+        );
+        assert!(private_cursor_dirty(&state, feed_id).await);
     }
 
     /// **A private manage row posts to the space and carries no URL**: its

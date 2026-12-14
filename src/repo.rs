@@ -514,6 +514,17 @@ impl Repo<'_> {
     }
 
     dispatch! {
+        /// Write a private feed's read state at its key, made or replaced.
+        space_put_read_state(
+            space: &oauth::space::SpaceRef,
+            collection: &str,
+            rkey: &str,
+            record: &crate::vetted::PrivateReadState
+        ) -> oauth::space::SpaceWrite,
+        rust: space_put_record
+    }
+
+    dispatch! {
         /// Whether the PDS supports spaces, with or without a grant (§3.2).
         space_support() -> oauth::space::Support,
         rust: space_support
