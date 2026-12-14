@@ -7585,7 +7585,7 @@ async fn export_opml(
     // while a truncated walk returned `Ok`; now that the walk refuses a short list,
     // this is the one caller that converts a refusal into data loss, and it is also
     // the recovery route the changelog points a locked-out reader at.
-    let subs = match state.repo().list_subscriptions_sorted(&did).await {
+    let mut subs = match state.repo().list_subscriptions_sorted(&did).await {
         Ok(subs) => subs,
         Err(err) => {
             tracing::warn!(%err, did = %did, "refusing to export an OPML we could not read in full");
@@ -7596,6 +7596,25 @@ async fn export_opml(
             .into_response());
         }
     };
+    // **Private feeds too, with their real URLs (§3.7)**: they are the
+    // reader's own data, and the export is how they leave. Read as the
+    // sidebar reads them; one that couldn't be refreshed, or whose URL can't
+    // be opened (a stand-in), refuses the export as a short public list does,
+    // rather than leave them out unsaid.
+    let (private, private_alert) = resolve_private_subscriptions(&state, &did).await;
+    if private_alert.is_some()
+        || private
+            .iter()
+            .any(|s| crate::private_feed::is_stand_in(&s.sub.url))
+    {
+        tracing::warn!(did = %did, "refusing to export an OPML without its private feeds");
+        return Ok(Redirect::to(&format!(
+            "/manage?flash={}",
+            qenc(EXPORT_INCOMPLETE_REFUSAL)
+        ))
+        .into_response());
+    }
+    subs.extend(private.into_iter().map(|s| (s.rkey, s.sub)));
     let folders = match state.repo().list_folders_sorted(&did).await {
         Ok(folders) => folders,
         Err(err) => {
@@ -7626,6 +7645,9 @@ async fn export_opml(
             .parse()
             .unwrap(),
     );
+    // It can hold private feeds' secret URLs: no cache may keep a copy.
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     Ok(resp)
 }
 
@@ -14829,6 +14851,67 @@ mod tests {
             "{public:?}"
         );
         assert!(private_cursor_dirty(&state, feed_id).await);
+    }
+
+    // ── private feeds: the OPML export (§3.7, PR 5c) ──────────────────────
+
+    /// `GET /opml/export` as [`PF_DID`].
+    async fn export_as_pf(state: &AppState) -> Response {
+        router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/opml/export")
+                    .header(header::COOKIE, session_cookie(state, PF_DID, None))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// **The export carries private feeds, with their real URLs, and is never
+    /// cached**: they are the reader's own data, and the file holds secrets.
+    #[tokio::test]
+    async fn the_opml_export_includes_private_feeds_and_is_not_cached() {
+        let (pds, _) = writable_space_pds().await;
+        let state = pf_state(&pds, true).await;
+        grant(&state, PF_DID, &granted_with_space(PF_DID)).await;
+        let resp = export_as_pf(&state).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(body.contains(PF_SECRET_URL), "{body}");
+        assert!(body.contains("Secret Club"), "{body}");
+        assert!(
+            !body.contains("private:"),
+            "a stand-in in the export: {body}"
+        );
+    }
+
+    /// **A space that can't be read refuses the export**, as a short public
+    /// list does: an OPML missing its private feeds, unsaid, is a backup that
+    /// silently lost them.
+    #[tokio::test]
+    async fn an_unreadable_space_refuses_the_opml_export() {
+        let (pds, _) = answering_space_pds(
+            (
+                500,
+                serde_json::json!({ "error": "InternalServerError", "message": "down" }),
+            ),
+            personal_space_listing(),
+        )
+        .await;
+        let state = pf_state(&pds, true).await;
+        grant(&state, PF_DID, &granted_with_space(PF_DID)).await;
+        private_sub(&state).await;
+        let resp = export_as_pf(&state).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let location = resp.headers()[header::LOCATION].to_str().unwrap();
+        assert!(location.starts_with("/manage?flash="), "{location}");
+        assert!(!location.contains("s3cr3t"));
     }
 
     // ── private feeds: stars go to the space (§3.4, PR 5c) ─────────────────
