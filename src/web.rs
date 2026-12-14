@@ -255,6 +255,14 @@ pub fn router(state: AppState) -> Router {
         .route("/subscriptions", post(add_subscription))
         .route("/subscriptions/{rkey}/delete", post(delete_subscription))
         .route("/subscriptions/{rkey}/rename", post(rename_subscription))
+        .route(
+            "/private-subscriptions/{rkey}/delete",
+            post(delete_private_subscription),
+        )
+        .route(
+            "/private-subscriptions/{rkey}/rename",
+            post(rename_private_subscription),
+        )
         .route("/folders", post(create_folder))
         .route("/folders/{rkey}/rename", post(rename_folder))
         .route("/folders/{rkey}/delete", post(delete_folder))
@@ -4289,6 +4297,183 @@ async fn publication_url_from_paste(state: &AppState, input: &str) -> Result<Str
     Ok(url)
 }
 
+/// What a private write needs (§3.4): the flag on, the keys configured, and a
+/// grant that covers subscriptions. Without it a private feed is refused as it
+/// always was.
+struct PrivateWrites {
+    grant: crate::oauth::scope::SpaceGrant,
+    keys: crate::private_feed::PrivateUrlKeys,
+    space: crate::oauth::space::SpaceRef,
+}
+
+async fn private_writes(state: &AppState, did: &str) -> Option<PrivateWrites> {
+    let runtime = state
+        .oauth
+        .as_deref()
+        .filter(|_| state.config.private_feeds)?;
+    let keys = crate::private_feed::PrivateUrlKeys::from_config(&state.config)?;
+    let session = crate::oauth::store::get_session(&state.db, &runtime.codec, did)
+        .await
+        .ok()
+        .flatten()?;
+    let grant = crate::oauth::scope::SpaceGrant::parse(&session.granted_scope, did)
+        .filter(|g| g.covers(lexicon::nsid::SUBSCRIPTION))?;
+    let space = crate::oauth::space::SpaceRef::personal(did).ok()?;
+    Some(PrivateWrites { grant, keys, space })
+}
+
+/// Shown when a private write couldn't be made: nothing was added or changed.
+const PRIVATE_WRITE_FAILED: &str =
+    "Couldn't save that to your private feeds just now, so nothing was changed. \
+     Try again in a moment.";
+
+/// The one spelling a private URL is keyed, stored and written under, on every
+/// path. Its row is found by an HMAC of the exact string, so the single add
+/// and an OPML import spelling the same feed differently (`PRIVATE.example`
+/// against `private.example`) would each make their own row and space record.
+/// Unparseable input is kept as given; the storable check refuses it later.
+fn private_url_form(raw: &str) -> String {
+    url::Url::parse(raw).map_or_else(|_| raw.to_string(), |u| u.to_string())
+}
+
+/// The rkey of the space's subscription to `url`, if it holds one. Asked
+/// after a write that failed without a refusal (a timeout, a dropped
+/// answer), since it may have landed anyway: reporting it as not made would
+/// send the reader to add it again, and a second create is a second record.
+async fn space_subscription_to(
+    state: &AppState,
+    did: &str,
+    w: &PrivateWrites,
+    url: &str,
+) -> Option<String> {
+    let records = state
+        .repo()
+        .space_list_records(did, &w.space, lexicon::nsid::SUBSCRIPTION)
+        .await
+        .ok()?;
+    records
+        .iter()
+        .find(|r| r.parse::<Subscription>().is_ok_and(|s| s.url == url))
+        .map(|r| r.rkey.clone())
+}
+
+/// A redirect to `/` with `flash`.
+fn flash_home(flash: &str) -> Response {
+    Redirect::to(&format!("/?flash={}", qenc(flash))).into_response()
+}
+
+/// Subscribe to `url`, a private feed, in the reader's space (§3.4): its
+/// private `feeds` row, a first poll, then the space record, and the private
+/// `sub_ref` once the space has it. Nothing public is written. Logged by feed
+/// id and rkey, never by URL.
+async fn add_private_subscription(
+    state: &AppState,
+    did: &str,
+    w: &PrivateWrites,
+    url: &str,
+    folder: Option<String>,
+) -> Result<Response, WebError> {
+    let pool = &state.db;
+    let feeds_cap = state.config.max_feeds_global;
+    if feeds_cap > 0
+        && crate::private_feed::find_private_feed(pool, &w.keys, url)
+            .await?
+            .is_none()
+    {
+        match store::count_feeds(pool).await {
+            Ok(n) if n >= feeds_cap => {
+                warn!(%did, feeds = n, cap = feeds_cap, "refused a private subscribe: global feeds ceiling reached");
+                return Ok(flash_home(
+                    "This instance is at its feed capacity right now. Please try again later.",
+                ));
+            }
+            Ok(_) => {}
+            Err(err) => warn!(%err, "could not count feeds for global-cap check; allowing"),
+        }
+    }
+    let feed_row = match crate::private_feed::private_feed_row(pool, &w.keys, url).await {
+        Ok(row) => row,
+        Err(err) => {
+            warn!(%err, %did, "could not store a private feed (not subscribed)");
+            return Ok(flash_home(UNSUPPORTED_FEED_URL_REFUSAL));
+        }
+    };
+    let feed_id = feed_row.id;
+    if store::holds_private_sub_ref(pool, did, feed_id).await? {
+        return Ok(Redirect::to(&format!(
+            "/?feed={}",
+            qenc(&format!("{PRIVATE_FEED_KEY_PREFIX}{feed_id}"))
+        ))
+        .into_response());
+    }
+
+    if let Ok(client) = feed::build_client() {
+        // Neither the error nor the outcome is logged: both can quote the URL
+        // (`Failed` carries the error's text). A failure is kept on the row,
+        // redacted, as the poller keeps it.
+        match feed::poll_feed_by_kind(pool, &client, &state.config, &feed_row).await {
+            Ok(outcome) => {
+                let updated = matches!(outcome, feed::PollOutcome::Updated { .. });
+                info!(feed_id, updated, "polled a new private subscription");
+                feed::settle_poll(pool, &feed_row.url, &outcome, state.config.poll_interval).await;
+            }
+            Err(_) => warn!(feed_id, "the first poll of a private subscription failed"),
+        }
+    }
+    let feed_row = sqlx::query_as::<_, store::Feed>("SELECT * FROM feeds WHERE id = ?1")
+        .bind(feed_id)
+        .fetch_optional(pool)
+        .await?
+        .unwrap_or(feed_row);
+
+    let mut sub = Subscription::new(url.to_string(), now_rfc3339());
+    sub.title = feed_row.title.clone();
+    sub.site_url = feed_row.site_url.clone();
+    sub.folder = folder
+        .map(|f| f.trim().to_string())
+        .filter(|f| !f.is_empty());
+    let record = match crate::vetted::PrivateSubscription::new(&w.grant, &sub) {
+        Ok(record) => record,
+        Err(err) => {
+            warn!(%err, %did, feed_id, "could not vet a private subscription");
+            return Ok(flash_home(PRIVATE_WRITE_FAILED));
+        }
+    };
+    match state
+        .repo()
+        .space_add_subscription(did, &w.space, lexicon::nsid::SUBSCRIPTION, &record)
+        .await
+    {
+        Ok(write) => {
+            info!(%did, feed_id, rkey = %write.uri.rkey, "wrote a private subscription to the space");
+            if let Err(err) = store::add_private_sub_ref(pool, did, feed_id).await {
+                warn!(%err, %did, feed_id, "could not record a private subscription locally; the next sync will");
+            }
+            Ok(Redirect::to("/").into_response())
+        }
+        Err(err) if crate::oauth::space::needs_reauthorization(&err) => {
+            warn!(%err, %did, feed_id, "the space refused a private subscription: the grant is gone");
+            Ok(flash_home(PRIVATE_FEEDS_NEED_REENABLING))
+        }
+        Err(err) => {
+            if let Some(rkey) = space_subscription_to(state, did, w, url).await {
+                info!(%did, feed_id, %rkey, "a private subscription write failed but had landed");
+                if let Err(err) = store::add_private_sub_ref(pool, did, feed_id).await {
+                    warn!(%err, %did, feed_id, "could not record a private subscription locally; the next sync will");
+                }
+                return Ok(Redirect::to("/").into_response());
+            }
+            warn!(%err, %did, feed_id, "could not write a private subscription to the space");
+            Ok(flash_home(PRIVATE_WRITE_FAILED))
+        }
+    }
+}
+
+/// Shown when the server refuses the grant a private write needed.
+const PRIVATE_FEEDS_NEED_REENABLING: &str =
+    "Your private feeds need re-enabling: FeatherReader no longer has permission \
+     to write them. Turn private feeds on again in Manage. Nothing was changed.";
+
 /// `POST /subscriptions` — subscribe by URL.
 async fn add_subscription(
     State(state): State<AppState>,
@@ -4355,6 +4540,12 @@ async fn add_subscription(
     if let feed::FeedPrivacy::Private(reason) =
         feed::classify_feed_privacy(publication_url.as_deref().unwrap_or(&input))
     {
+        // With a grant it goes to the space, as typed: a private URL is the
+        // feed itself, not a page to discover one from.
+        if let Some(w) = private_writes(&state, &did).await {
+            let url = private_url_form(&input);
+            return add_private_subscription(&state, &did, &w, &url, form.folder).await;
+        }
         info!(url = feed::PRIVATE_URL_MARKER, %reason, %did, "refused private/paid feed at add (not fetched or stored)");
         return Ok(
             Redirect::to(&format!("/?flash={}", qenc(PRIVATE_FEED_REFUSAL))).into_response(),
@@ -4399,6 +4590,9 @@ async fn add_subscription(
     let vetted_url = match store::FeedUrl::vetted(&feed_url, state.config.standard_site) {
         Ok(url) => url,
         Err(store::FeedUrlRefusal::Private(reason)) => {
+            if let Some(w) = private_writes(&state, &did).await {
+                return add_private_subscription(&state, &did, &w, &feed_url, form.folder).await;
+            }
             info!(url = feed::PRIVATE_URL_MARKER, %reason, %did, "refused private/paid feed after resolution (not stored)");
             return Ok(
                 Redirect::to(&format!("/?flash={}", qenc(PRIVATE_FEED_REFUSAL))).into_response(),
@@ -4486,6 +4680,123 @@ async fn delete_subscription(
         Err(err) => warn!(%err, %did, %rkey, "PDS unsubscribe failed"),
     }
     Ok(Redirect::to("/").into_response())
+}
+
+/// `POST /private-subscriptions/:rkey/delete`: unsubscribe from a private
+/// feed (delete its space record). The next sync drops its `sub_ref`.
+async fn delete_private_subscription(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(rkey): Path<String>,
+) -> Result<Response, WebError> {
+    let did = match current_did(&state, &headers).await {
+        Some(d) => d,
+        None => return Ok(Redirect::to("/login").into_response()),
+    };
+    let Some(w) = private_writes(&state, &did).await else {
+        return Ok(flash_home(PRIVATE_FEEDS_NEED_REENABLING));
+    };
+    match state
+        .repo()
+        .space_delete_record(&did, &w.space, lexicon::nsid::SUBSCRIPTION, &rkey)
+        .await
+    {
+        Ok(()) => {
+            info!(%did, %rkey, "unsubscribed from a private feed (deleted its space record)");
+            Ok(Redirect::to("/").into_response())
+        }
+        Err(err) => {
+            warn!(%err, %did, %rkey, "could not delete a private subscription");
+            Ok(flash_home(PRIVATE_WRITE_FAILED))
+        }
+    }
+}
+
+/// Form body for `POST /private-subscriptions/:rkey/rename`: the title and
+/// folder, and what each was pre-filled with (#149). No URL: a private feed's
+/// is the secret, and never reaches the page to be edited.
+#[derive(Debug, Deserialize)]
+struct RenamePrivateSubForm {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    folder: Option<String>,
+    #[serde(default)]
+    seen_title: Option<String>,
+    #[serde(default)]
+    seen_folder: Option<String>,
+}
+
+/// `POST /private-subscriptions/:rkey/rename`: retitle a private feed and/or
+/// move it to a folder. Only what the reader changed from what they saw is
+/// applied to the record as read (#149); the space has no `swapRecord`
+/// (§3.3), so the read and the put are as close together as they can be.
+async fn rename_private_subscription(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(rkey): Path<String>,
+    Form(form): Form<RenamePrivateSubForm>,
+) -> Result<Response, WebError> {
+    use lexicon::nsid::SUBSCRIPTION;
+    let did = match current_did(&state, &headers).await {
+        Some(d) => d,
+        None => return Ok(Redirect::to("/login").into_response()),
+    };
+    let Some(w) = private_writes(&state, &did).await else {
+        return Ok(flash_home(PRIVATE_FEEDS_NEED_REENABLING));
+    };
+    let repo = state.repo();
+    let mut sub: Subscription = match repo
+        .space_get_record(&did, &w.space, SUBSCRIPTION, &rkey)
+        .await
+    {
+        Ok(Some(record)) => match record.parse() {
+            Ok(sub) => sub,
+            Err(_) => {
+                warn!(%did, %rkey, "a private subscription to rename can't be read");
+                return Ok(flash_home(PRIVATE_WRITE_FAILED));
+            }
+        },
+        Ok(None) => {
+            return Ok(flash_home(
+                "That private feed isn't in your list any more, so nothing was changed.",
+            ))
+        }
+        Err(err) => {
+            warn!(%err, %did, %rkey, "could not read a private subscription to rename");
+            return Ok(flash_home(PRIVATE_WRITE_FAILED));
+        }
+    };
+    if let Some(title) = form.title.as_deref().map(str::trim) {
+        if form.seen_title.as_deref().map(str::trim) != Some(title) {
+            sub.title = (!title.is_empty()).then(|| title.to_string());
+        }
+    }
+    if let Some(folder) = form.folder.as_deref().map(str::trim) {
+        if form.seen_folder.as_deref().map(str::trim) != Some(folder) {
+            sub.folder = (!folder.is_empty()).then(|| folder.to_string());
+        }
+    }
+    let record = match crate::vetted::PrivateSubscription::new(&w.grant, &sub) {
+        Ok(record) => record,
+        Err(err) => {
+            warn!(%err, %did, %rkey, "could not vet a private subscription");
+            return Ok(flash_home(PRIVATE_WRITE_FAILED));
+        }
+    };
+    match repo
+        .space_put_subscription(&did, &w.space, SUBSCRIPTION, &rkey, &record)
+        .await
+    {
+        Ok(_) => {
+            info!(%did, %rkey, "renamed a private subscription");
+            Ok(Redirect::to("/manage").into_response())
+        }
+        Err(err) => {
+            warn!(%err, %did, %rkey, "could not rename a private subscription");
+            Ok(flash_home(PRIVATE_WRITE_FAILED))
+        }
+    }
 }
 
 /// Form body for `POST /subscriptions/:rkey/rename`.
@@ -6775,8 +7086,13 @@ async fn import_opml(
                 .or_insert_with(|| folder_uri(&did, &rkey));
         }
     }
+    // **Only a category holding a public feed makes a folder.** A folder is a
+    // public record, so one made for private feeds alone would publish its
+    // name ("Paid newsletters") with nothing public in it. Their entries go
+    // unfiled unless a folder of that name already exists.
     let mut wanted_folders: Vec<String> = feeds
         .iter()
+        .filter(|f| store::FeedUrl::vetted(&f.feed_url, state.config.standard_site).is_ok())
         .filter_map(|f| f.folder.clone())
         .filter(|n| !n.is_empty())
         .collect();
@@ -6840,6 +7156,13 @@ async fn import_opml(
     // produced a label — so an OPML from a standard.site-enabled instance
     // imported "successfully" with entries missing and no reason given.
     let mut skipped_unsupported: usize = 0;
+    // With a grant, a private entry goes to the space (§3.4) rather than
+    // being skipped; without one it is skipped as it always was.
+    let private_w = private_writes(&state, &did).await;
+    let mut private_subs: Vec<Subscription> = Vec::new();
+    // A private entry's row is only made after the loop, so a URL listed twice
+    // would look new twice to the global ceiling, and be written twice.
+    let mut seen_private: std::collections::HashSet<String> = Default::default();
     for f in &feeds {
         // `xmlUrl` is whatever the uploaded file says, and nothing on this path
         // ever parsed it — the single-add path can't reach here because
@@ -6852,7 +7175,7 @@ async fn import_opml(
         // Both checks are the vetted `FeedUrl` (#260), which the cache row
         // below cannot be written without.
         let vetted_url = match store::FeedUrl::vetted(&f.feed_url, state.config.standard_site) {
-            Ok(url) => url,
+            Ok(url) => Some(url),
             Err(store::FeedUrlRefusal::NotStorable) => {
                 info!(
                     %did,
@@ -6861,6 +7184,9 @@ async fn import_opml(
                 skipped_unsupported += 1;
                 continue;
             }
+            // Private, to the space: no `FeedUrl`, since it never gets a
+            // public row.
+            Err(store::FeedUrlRefusal::Private(_)) if private_w.is_some() => None,
             Err(store::FeedUrlRefusal::Private(reason)) => {
                 info!(feed = feed::PRIVATE_URL_MARKER, %reason, %did, "skipped private/paid feed on OPML import (not stored)");
                 // Report by title where we have one, else the (public-safe) host.
@@ -6872,6 +7198,16 @@ async fn import_opml(
                 skipped_private.push(label);
                 continue;
             }
+        };
+        // A private entry is keyed by the same spelling the single add uses.
+        let feed_url = if vetted_url.is_none() {
+            let url = private_url_form(&f.feed_url);
+            if !seen_private.insert(url.clone()) {
+                continue;
+            }
+            url
+        } else {
+            f.feed_url.clone()
         };
 
         // Over-cap: stop importing once headroom is exhausted (count the rest so
@@ -6887,14 +7223,23 @@ async fn import_opml(
         // it's exhausted, refuse to cache further NEW feeds (existing URLs are
         // free — they add no row). Checked before decrementing the per-DID
         // headroom so a dropped feed doesn't burn the caller's own quota.
-        let is_new = match store::get_feed_by_url(pool, &f.feed_url).await {
-            Ok(existing) => existing.is_none(),
-            // On a lookup error, treat as existing (don't consume global
-            // headroom) but still allow the upsert to proceed.
-            Err(err) => {
-                warn!(%err, feed = %f.feed_url, "get_feed_by_url failed during OPML global-cap check");
-                false
-            }
+        let is_new = match (&vetted_url, &private_w) {
+            (None, Some(w)) => crate::private_feed::find_private_feed(pool, &w.keys, &feed_url)
+                .await
+                .map(|row| row.is_none())
+                .unwrap_or_else(|err| {
+                    warn!(%err, "a private lookup failed during the OPML global-cap check");
+                    false
+                }),
+            _ => match store::get_feed_by_url(pool, &f.feed_url).await {
+                Ok(existing) => existing.is_none(),
+                // On a lookup error, treat as existing (don't consume global
+                // headroom) but still allow the upsert to proceed.
+                Err(err) => {
+                    warn!(%err, feed = %f.feed_url, "get_feed_by_url failed during OPML global-cap check");
+                    false
+                }
+            },
         };
         if is_new {
             if let Some(g) = global_headroom.as_mut() {
@@ -6912,13 +7257,17 @@ async fn import_opml(
             *h -= 1;
         }
 
-        let mut sub = Subscription::new(f.feed_url.clone(), now.clone());
+        let mut sub = Subscription::new(feed_url, now.clone());
         sub.title = f.title.clone();
         sub.site_url = f.site_url.clone();
         sub.folder = f
             .folder
             .as_ref()
             .and_then(|name| folder_uris.get(name).cloned());
+        let Some(vetted_url) = vetted_url else {
+            private_subs.push(sub);
+            continue;
+        };
         subs.push(sub);
         // Same support ticket as the single-add path: no `feeds` row means the
         // poller never selects this subscription, so the import looks like it
@@ -6940,6 +7289,15 @@ async fn import_opml(
             uncached += 1;
         }
     }
+
+    // The private entries, one space record each: spaces have no
+    // `applyWrites` the spike tested.
+    let private_landed = match private_w.as_ref() {
+        Some(w) if !private_subs.is_empty() => {
+            import_private_subscriptions(&state, &did, w, &private_subs).await
+        }
+        _ => 0,
+    };
 
     // **A failed PDS write is not an import.**
     //
@@ -6968,7 +7326,7 @@ async fn import_opml(
             landed
         }
     };
-    if landed == 0 && !subs.is_empty() {
+    if landed == 0 && !subs.is_empty() && private_landed == 0 {
         return Ok(Redirect::to(&format!(
             "/?flash={}",
             qenc(
@@ -6980,7 +7338,9 @@ async fn import_opml(
     }
 
     // Report the import count, plus any private/paid feeds skipped as unsupported.
-    let mut flash = if landed < subs.len() {
+    let mut flash = if subs.is_empty() {
+        String::new()
+    } else if landed < subs.len() {
         format!(
             "Imported {landed} of {} feeds: your PDS stopped accepting them part-way, so the \
              other {} may not have been saved. Importing the same file again would add the first \
@@ -6991,6 +7351,20 @@ async fn import_opml(
     } else {
         format!("Imported {} feeds", subs.len())
     };
+    if !private_subs.is_empty() {
+        if !flash.is_empty() {
+            flash.push_str(". ");
+        }
+        flash.push_str(&if private_landed == private_subs.len() {
+            format!("Imported {private_landed} private feed(s) into your private feeds")
+        } else {
+            format!(
+                "Imported {private_landed} of {} private feeds into your private feeds; the \
+                 others couldn't be saved there",
+                private_subs.len()
+            )
+        });
+    }
     if uncached > 0 {
         flash.push_str(&format!(
             ". {uncached} of them could not be cached locally and may not update until the next import."
@@ -7021,6 +7395,71 @@ async fn import_opml(
         ));
     }
     Ok(Redirect::to(&format!("/?flash={}", qenc(&flash))).into_response())
+}
+
+/// Write `subs`, private OPML entries, to the reader's space: a private row,
+/// a space record and a private `sub_ref` each, the poller left to fetch them
+/// as for a public import. Stops at the first refused space write, as a
+/// batch would. Returns how many landed. Logged by count and rkey, never by
+/// URL.
+async fn import_private_subscriptions(
+    state: &AppState,
+    did: &str,
+    w: &PrivateWrites,
+    subs: &[Subscription],
+) -> usize {
+    let pool = &state.db;
+    let mut landed = 0;
+    for sub in subs {
+        let feed_id = match crate::private_feed::private_feed_row(pool, &w.keys, &sub.url).await {
+            Ok(row) => row.id,
+            Err(err) => {
+                warn!(%err, %did, "OPML import could not store a private feed; skipping it");
+                continue;
+            }
+        };
+        if store::holds_private_sub_ref(pool, did, feed_id)
+            .await
+            .unwrap_or(false)
+        {
+            landed += 1;
+            continue;
+        }
+        let Ok(record) = crate::vetted::PrivateSubscription::new(&w.grant, sub) else {
+            continue;
+        };
+        match state
+            .repo()
+            .space_add_subscription(did, &w.space, lexicon::nsid::SUBSCRIPTION, &record)
+            .await
+        {
+            Ok(write) => {
+                landed += 1;
+                info!(%did, feed_id, rkey = %write.uri.rkey, "imported a private subscription to the space");
+                if let Err(err) = store::add_private_sub_ref(pool, did, feed_id).await {
+                    warn!(%err, %did, feed_id, "could not record a private subscription locally; the next sync will");
+                }
+            }
+            Err(err) => {
+                let landed_anyway = if crate::oauth::space::needs_reauthorization(&err) {
+                    None
+                } else {
+                    space_subscription_to(state, did, w, &sub.url).await
+                };
+                if let Some(rkey) = landed_anyway {
+                    landed += 1;
+                    info!(%did, feed_id, %rkey, "an imported private subscription's write failed but had landed");
+                    if let Err(err) = store::add_private_sub_ref(pool, did, feed_id).await {
+                        warn!(%err, %did, feed_id, "could not record a private subscription locally; the next sync will");
+                    }
+                    continue;
+                }
+                warn!(%err, %did, landed, total = subs.len(), "OPML import's private space write failed; stopping");
+                break;
+            }
+        }
+    }
+    landed
 }
 
 /// A public-safe label for a skipped private feed when it has no title: just the
@@ -13745,6 +14184,392 @@ mod tests {
             private: true,
         };
         assert!(!s.key().contains("s3cr3t"), "{}", s.key());
+    }
+
+    // ── private feeds: the writes go to the space (§3.4) ───────────────────
+
+    /// A PDS that accepts every write and logs each call. Its space holds one
+    /// subscription, `priv0`, to [`PF_SECRET_URL`]; its public repo is empty.
+    async fn writable_space_pds() -> (String, XrpcLog) {
+        let space = format!("at:space/{PF_DID}/community.lexicon.rss.library/self");
+        spawn_pds(move |call| {
+            let sub = lexicon::nsid::SUBSCRIPTION;
+            let reply = match call.nsid.as_str() {
+                "com.atproto.repo.listRecords" => serde_json::json!({ "records": [] }),
+                "com.atproto.space.listRecords" => serde_json::json!({ "records": [{
+                    "collection": sub,
+                    "rkey": "priv0",
+                    "cid": "b",
+                    "value": sub_record(PF_SECRET_URL, "Secret Club"),
+                }] }),
+                "com.atproto.space.getRecord" => serde_json::json!({
+                    "uri": format!("{space}/{PF_DID}/{sub}/priv0"),
+                    "cid": "b",
+                    "value": sub_record(PF_SECRET_URL, "Secret Club"),
+                }),
+                "com.atproto.space.createRecord" => serde_json::json!({
+                    "uri": format!("{space}/{PF_DID}/{sub}/new1"),
+                    "cid": "c",
+                }),
+                "com.atproto.space.putRecord" => serde_json::json!({
+                    "uri": format!(
+                        "{space}/{PF_DID}/{sub}/{}",
+                        call.body["rkey"].as_str().unwrap_or_default()
+                    ),
+                    "cid": "d",
+                }),
+                "com.atproto.space.deleteRecord" => serde_json::json!({}),
+                "com.atproto.space.listSpaces" => personal_space_listing(),
+                "com.atproto.repo.applyWrites" => {
+                    let n = call.body["writes"].as_array().map_or(0, Vec::len);
+                    let results: Vec<serde_json::Value> = (0..n)
+                        .map(|i| {
+                            serde_json::json!({
+                                "uri": format!("at://{PF_DID}/{sub}/pub{i}"),
+                                "cid": "e",
+                            })
+                        })
+                        .collect();
+                    serde_json::json!({ "results": results })
+                }
+                "com.atproto.repo.createRecord" => serde_json::json!({
+                    "uri": format!("at://{PF_DID}/{sub}/pubx"),
+                    "cid": "e",
+                }),
+                other => panic!("unexpected call to {other}"),
+            };
+            (200, reply)
+        })
+        .await
+    }
+
+    /// Every public write the fake received.
+    fn public_writes(log: &XrpcLog) -> Vec<serde_json::Value> {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c.nsid.as_str(),
+                    "com.atproto.repo.createRecord"
+                        | "com.atproto.repo.putRecord"
+                        | "com.atproto.repo.deleteRecord"
+                        | "com.atproto.repo.applyWrites"
+                )
+            })
+            .map(|c| c.body.clone())
+            .collect()
+    }
+
+    /// The bodies of every `nsid` call the fake received.
+    fn bodies_of(log: &XrpcLog, nsid: &str) -> Vec<serde_json::Value> {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.nsid == nsid)
+            .map(|c| c.body.clone())
+            .collect()
+    }
+
+    /// **A private feed added with a grant goes to the space alone**: a space
+    /// record with its URL, a private row and `sub_ref`, no public write, and
+    /// no token in the logs or the redirect.
+    #[tokio::test]
+    async fn adding_a_private_feed_with_a_grant_writes_only_to_the_space() {
+        let (pds, log) = writable_space_pds().await;
+        let state = pf_state(&pds, true).await;
+        grant(&state, PF_DID, &granted_with_space(PF_DID)).await;
+        let form = format!("url={}", qenc(PF_SECRET_URL));
+        let (resp, logs) = logs_of(post_form(&state, PF_DID, "/subscriptions", form)).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let location = resp.headers()[header::LOCATION].to_str().unwrap();
+        assert_eq!(location, "/", "refused or failed: {location}");
+
+        let created = bodies_of(&log, "com.atproto.space.createRecord");
+        assert_eq!(created.len(), 1, "{created:?}");
+        assert_eq!(created[0]["record"]["url"], PF_SECRET_URL);
+        assert_eq!(created[0]["collection"], lexicon::nsid::SUBSCRIPTION);
+        assert!(public_writes(&log).is_empty(), "{:?}", public_writes(&log));
+        assert_eq!(private_ids(&state).await.len(), 1, "no private sub_ref");
+        assert!(!logs.contains("s3cr3t"), "the token reached the logs");
+    }
+
+    /// **Unsubscribing a private feed deletes its space record**, and nothing
+    /// public.
+    #[tokio::test]
+    async fn unsubscribing_a_private_feed_deletes_its_space_record() {
+        let (pds, log) = writable_space_pds().await;
+        let state = pf_state(&pds, true).await;
+        grant(&state, PF_DID, &granted_with_space(PF_DID)).await;
+        let resp = post_form(
+            &state,
+            PF_DID,
+            "/private-subscriptions/priv0/delete",
+            String::new(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let deleted = bodies_of(&log, "com.atproto.space.deleteRecord");
+        assert_eq!(deleted.len(), 1, "{deleted:?}");
+        assert_eq!(deleted[0]["collection"], lexicon::nsid::SUBSCRIPTION);
+        assert_eq!(deleted[0]["rkey"], "priv0");
+        assert!(public_writes(&log).is_empty());
+    }
+
+    /// **Renaming a private feed rewrites its space record**: the new title,
+    /// the URL as it was, nothing public.
+    #[tokio::test]
+    async fn renaming_a_private_feed_rewrites_its_space_record() {
+        let (pds, log) = writable_space_pds().await;
+        let state = pf_state(&pds, true).await;
+        grant(&state, PF_DID, &granted_with_space(PF_DID)).await;
+        let resp = post_form(
+            &state,
+            PF_DID,
+            "/private-subscriptions/priv0/rename",
+            "title=Renamed&seen_title=Secret+Club".into(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let put = bodies_of(&log, "com.atproto.space.putRecord");
+        assert_eq!(put.len(), 1, "{put:?}");
+        assert_eq!(put[0]["rkey"], "priv0");
+        assert_eq!(put[0]["record"]["title"], "Renamed");
+        assert_eq!(put[0]["record"]["url"], PF_SECRET_URL);
+        assert!(public_writes(&log).is_empty());
+    }
+
+    /// **An OPML import sends a tokened entry to the space** and only the
+    /// public one to the repo.
+    #[tokio::test]
+    async fn an_opml_import_sends_a_private_entry_to_the_space() {
+        let (pds, log) = writable_space_pds().await;
+        let state = pf_state(&pds, true).await;
+        grant(&state, PF_DID, &granted_with_space(PF_DID)).await;
+        let opml = format!(
+            r#"<?xml version="1.0"?><opml version="2.0"><body>
+            <outline type="rss" text="Secret Club" xmlUrl="{}"/>
+            <outline type="rss" text="Public" xmlUrl="{PF_PUBLIC_URL}"/>
+            </body></opml>"#,
+            PF_SECRET_URL.replace('&', "&amp;")
+        );
+        let (content_type, body) = opml_multipart(opml.as_bytes());
+        let resp = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/opml")
+                    .header(header::COOKIE, session_cookie(&state, PF_DID, None))
+                    .header("content-type", content_type)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let location = resp.headers()[header::LOCATION].to_str().unwrap();
+        assert!(location.contains("private"), "{location}");
+        assert!(!location.contains("s3cr3t"));
+
+        let created = bodies_of(&log, "com.atproto.space.createRecord");
+        assert_eq!(created.len(), 1, "{created:?}");
+        assert_eq!(created[0]["record"]["url"], PF_SECRET_URL);
+        let public = public_writes(&log);
+        assert!(
+            public.iter().all(|b| !b.to_string().contains("s3cr3t")),
+            "the token reached a public write: {public:?}"
+        );
+        assert!(
+            public.iter().any(|b| b.to_string().contains(PF_PUBLIC_URL)),
+            "the public entry wasn't imported: {public:?}"
+        );
+        assert_eq!(private_ids(&state).await.len(), 1);
+    }
+
+    /// A PDS whose space write fails without a refusal (a 502, as when the
+    /// answer is lost on the way back), but whose space lists `priv0`, a
+    /// subscription to [`PF_SECRET_URL`]: the write landed after all.
+    async fn space_pds_failing_creates() -> (String, XrpcLog) {
+        spawn_pds(move |call| match call.nsid.as_str() {
+            "com.atproto.repo.listRecords" => (200, serde_json::json!({ "records": [] })),
+            "com.atproto.space.listRecords" => (
+                200,
+                serde_json::json!({ "records": [{
+                    "collection": lexicon::nsid::SUBSCRIPTION,
+                    "rkey": "priv0",
+                    "cid": "b",
+                    "value": sub_record(PF_SECRET_URL, "Secret Club"),
+                }] }),
+            ),
+            "com.atproto.space.createRecord" => (
+                502,
+                serde_json::json!({ "error": "UpstreamFailure", "message": "bad gateway" }),
+            ),
+            "com.atproto.space.listSpaces" => (200, personal_space_listing()),
+            other => panic!("unexpected call to {other}"),
+        })
+        .await
+    }
+
+    /// **A failed write that landed anyway is a subscription**, not "nothing
+    /// was changed": that would send the reader to add it again, and a second
+    /// create is a second record.
+    #[tokio::test]
+    async fn a_private_write_that_landed_despite_failing_is_kept() {
+        let (pds, _) = space_pds_failing_creates().await;
+        let state = pf_state(&pds, true).await;
+        grant(&state, PF_DID, &granted_with_space(PF_DID)).await;
+        let form = format!("url={}", qenc(PF_SECRET_URL));
+        let resp = post_form(&state, PF_DID, "/subscriptions", form).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let location = resp.headers()[header::LOCATION].to_str().unwrap();
+        assert_eq!(location, "/", "reported as failed: {location}");
+        assert_eq!(private_ids(&state).await.len(), 1, "no private sub_ref");
+    }
+
+    /// **A failed write that didn't land still says so**, and records nothing.
+    #[tokio::test]
+    async fn a_private_write_that_failed_and_did_not_land_says_so() {
+        let (pds, _) = space_pds_failing_creates().await;
+        let state = pf_state(&pds, true).await;
+        grant(&state, PF_DID, &granted_with_space(PF_DID)).await;
+        let other = "https://private.example/other.xml?token=s3cr3t-9876543210";
+        let resp = post_form(
+            &state,
+            PF_DID,
+            "/subscriptions",
+            format!("url={}", qenc(other)),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let location = resp.headers()[header::LOCATION].to_str().unwrap();
+        assert!(location.starts_with("/?flash=Couldn"), "{location}");
+        assert!(private_ids(&state).await.is_empty());
+    }
+
+    /// **A private feed listed twice in an OPML file is one feed**, however
+    /// it's spelled: one space record under the single add's spelling, and
+    /// one slot of the global ceiling, not two.
+    #[tokio::test]
+    async fn an_opml_private_feed_listed_twice_is_imported_once() {
+        let (pds, log) = writable_space_pds().await;
+        let state = test_state_on_pds_and(&[PF_DID], &pds, |c| {
+            c.private_feeds = true;
+            c.public_url = "https://feather-reader.example".into();
+            c.max_feeds_global = 1;
+        })
+        .await;
+        grant(&state, PF_DID, &granted_with_space(PF_DID)).await;
+        assert_eq!(store::count_feeds(&state.db).await.unwrap(), 0);
+        let shouting = PF_SECRET_URL.replace("private.example", "PRIVATE.example");
+        let opml = format!(
+            r#"<?xml version="1.0"?><opml version="2.0"><body>
+            <outline type="rss" text="Secret Club" xmlUrl="{}"/>
+            <outline type="rss" text="Secret Club again" xmlUrl="{}"/>
+            </body></opml>"#,
+            shouting.replace('&', "&amp;"),
+            PF_SECRET_URL.replace('&', "&amp;")
+        );
+        let (content_type, body) = opml_multipart(opml.as_bytes());
+        let resp = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/opml")
+                    .header(header::COOKIE, session_cookie(&state, PF_DID, None))
+                    .header("content-type", content_type)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let location = resp.headers()[header::LOCATION].to_str().unwrap();
+        assert!(
+            !location.contains("capacity"),
+            "the duplicate used a slot: {location}"
+        );
+
+        let created = bodies_of(&log, "com.atproto.space.createRecord");
+        assert_eq!(created.len(), 1, "{created:?}");
+        assert_eq!(created[0]["record"]["url"], PF_SECRET_URL);
+        assert_eq!(private_ids(&state).await.len(), 1);
+    }
+
+    /// **A category of private feeds alone makes no public folder**: its name
+    /// would be published with nothing public in it. Its entry goes unfiled;
+    /// a category holding a public feed still gets its folder.
+    #[tokio::test]
+    async fn an_opml_category_of_private_feeds_makes_no_public_folder() {
+        let (pds, log) = writable_space_pds().await;
+        let state = pf_state(&pds, true).await;
+        grant(&state, PF_DID, &granted_with_space(PF_DID)).await;
+        let opml = format!(
+            r#"<?xml version="1.0"?><opml version="2.0"><body>
+            <outline text="Paid newsletters">
+              <outline type="rss" text="Secret Club" xmlUrl="{}"/>
+            </outline>
+            <outline text="News">
+              <outline type="rss" text="Public" xmlUrl="{PF_PUBLIC_URL}"/>
+            </outline>
+            </body></opml>"#,
+            PF_SECRET_URL.replace('&', "&amp;")
+        );
+        let (content_type, body) = opml_multipart(opml.as_bytes());
+        let resp = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/opml")
+                    .header(header::COOKIE, session_cookie(&state, PF_DID, None))
+                    .header("content-type", content_type)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+
+        let public = public_writes(&log);
+        assert!(
+            public
+                .iter()
+                .all(|b| !b.to_string().contains("Paid newsletters")),
+            "the private-only category was published: {public:?}"
+        );
+        assert!(
+            public.iter().any(|b| b.to_string().contains("\"News\"")),
+            "the public category lost its folder: {public:?}"
+        );
+        let created = bodies_of(&log, "com.atproto.space.createRecord");
+        assert_eq!(created.len(), 1, "{created:?}");
+        assert!(
+            created[0]["record"]
+                .get("folder")
+                .is_none_or(|f| f.is_null()),
+            "{created:?}"
+        );
+    }
+
+    /// **A private manage row posts to the space and carries no URL**: its
+    /// forms name the space routes, and no input holds the secret or its key.
+    #[tokio::test]
+    async fn a_private_manage_row_posts_to_the_space_without_its_url() {
+        let (pds, _) = writable_space_pds().await;
+        let state = pf_state(&pds, true).await;
+        grant(&state, PF_DID, &granted_with_space(PF_DID)).await;
+        let (_, html) = page_at(&state, "/manage").await;
+        assert!(
+            html.contains("/private-subscriptions/priv0/rename")
+                && html.contains("/private-subscriptions/priv0/delete"),
+            "{html}"
+        );
+        assert!(
+            !html.contains("\"/subscriptions/priv0/"),
+            "a public form for it"
+        );
+        assert!(!html.contains("s3cr3t"));
+        assert!(!html.contains("value=\"id:"), "its key in an input");
     }
 
     // ── #290: `saved.entryId` follows the item-id rule ───────────────────────
