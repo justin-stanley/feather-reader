@@ -4069,6 +4069,9 @@ async fn toggle_star(
                 None
             }
         };
+        if !entry_url.is_empty() && public_feed.is_none() {
+            star_privately(&state, &did, &entry, &entry_url, starred).await;
+        }
         if let (false, Some(public_feed)) = (entry_url.is_empty(), public_feed) {
             // **The item's id, by the item-id rule (#290)**, the one a
             // readState record names items by (`docs/lexicon.md`): the
@@ -4150,6 +4153,120 @@ async fn toggle_star(
 }
 
 /// The feed URL for a cached feed id, if the row exists.
+/// A private feed's star, in the reader's space (§3.4): starring writes a
+/// saved record naming the real feed URL, un-starring deletes every one that
+/// names the entry. Best-effort, as the public write is: the local star has
+/// already landed, and with no grant it stays local.
+///
+/// **The space is read first**, both ways: un-starring needs the rkeys, and a
+/// star the space already holds (an earlier write whose answer was lost, or
+/// another client's) isn't written twice. Only for an entry of a private row;
+/// any other entry the public path doesn't take, this leaves alone. Logged by
+/// entry and feed id, never by URL: a paid feed's links can carry its token.
+async fn star_privately(
+    state: &AppState,
+    did: &str,
+    entry: &store::Entry,
+    entry_url: &str,
+    starred: bool,
+) {
+    let pool = &state.db;
+    let Some(w) = private_writes(state, did).await else {
+        return;
+    };
+    if !w.grant.covers(lexicon::nsid::SAVED) {
+        return;
+    }
+    let feed = match sqlx::query_as::<_, store::Feed>("SELECT * FROM feeds WHERE id = ?1")
+        .bind(entry.feed_id)
+        .fetch_optional(pool)
+        .await
+    {
+        Ok(Some(feed)) if feed.private => feed,
+        Ok(_) => return,
+        Err(err) => {
+            warn!(%err, %did, entry_id = entry.id, "could not read a starred entry's feed; starred locally only");
+            return;
+        }
+    };
+    let real = match feed.fetch_url(Some(&w.keys)) {
+        Ok(url) => url.into_owned(),
+        Err(err) => {
+            warn!(%err, %did, feed_id = feed.id, "could not open a private feed's url; starred locally only");
+            return;
+        }
+    };
+    // The item id by the item-id rule (#290), as the public path names it.
+    let item_id = store::guids_for_entry_ids(pool, did, &feed.url, &[entry.id])
+        .await
+        .ok()
+        .and_then(|mut ids| ids.remove(&entry.id))
+        .map(|item| item.id);
+    let names_it = |r: &Saved| {
+        r.url == entry_url
+            || r.entry_id
+                .as_deref()
+                .is_some_and(|e| e == entry.guid || Some(e) == item_id.as_deref())
+    };
+    let held = match state
+        .repo()
+        .space_list_records(did, &w.space, lexicon::nsid::SAVED)
+        .await
+    {
+        Ok(held) => held,
+        Err(err) => {
+            warn!(%err, %did, entry_id = entry.id, "could not list private saved entries; starred locally only");
+            return;
+        }
+    };
+    let naming: Vec<&str> = held
+        .iter()
+        .filter(|r| r.parse::<Saved>().is_ok_and(|s| names_it(&s)))
+        .map(|r| r.rkey.as_str())
+        .collect();
+
+    if !starred {
+        for rkey in naming {
+            match state
+                .repo()
+                .space_delete_record(did, &w.space, lexicon::nsid::SAVED, rkey)
+                .await
+            {
+                Ok(()) => info!(%did, entry_id = entry.id, %rkey, "removed a private saved entry"),
+                Err(err) => warn!(%err, %did, %rkey, "could not remove a private saved entry"),
+            }
+        }
+        return;
+    }
+    if !naming.is_empty() {
+        return;
+    }
+    let mut saved = Saved::new(entry_url.to_string(), now_rfc3339());
+    saved.title = entry.title.clone();
+    saved.feed_url = Some(real);
+    saved.entry_id = item_id;
+    let record = match crate::vetted::PrivateSaved::new(&w.grant, &saved) {
+        Ok(record) => record,
+        Err(err) => {
+            warn!(%err, %did, entry_id = entry.id, "a private saved entry was refused; starred locally only");
+            return;
+        }
+    };
+    match state
+        .repo()
+        .space_add_saved(did, &w.space, lexicon::nsid::SAVED, &record)
+        .await
+    {
+        Ok(write) => {
+            info!(%did, entry_id = entry.id, rkey = %write.uri.rkey, "wrote a private saved entry to the space");
+        }
+        Err(_) => {
+            // Not the error: the server's message can quote the record.
+            warn!(%did, entry_id = entry.id, "could not write a private saved entry; starred locally only");
+        }
+    }
+}
+
 async fn feed_url_for_id(pool: &store::Pool, feed_id: i64) -> Option<String> {
     sqlx::query_scalar::<_, String>("SELECT url FROM feeds WHERE id = ?1")
         .bind(feed_id)
@@ -14712,6 +14829,184 @@ mod tests {
             "{public:?}"
         );
         assert!(private_cursor_dirty(&state, feed_id).await);
+    }
+
+    // ── private feeds: stars go to the space (§3.4, PR 5c) ─────────────────
+
+    /// A private entry's link, carrying a token as a paid feed's can.
+    const PF_POST_URL: &str = "https://private.example/post/1?token=s3cr3t-post";
+
+    /// A PDS whose space holds `priv0` (a subscription to [`PF_SECRET_URL`])
+    /// and `held` saved records, and accepts every create and delete; its
+    /// public repo is empty.
+    async fn saved_space_pds(held: Vec<serde_json::Value>) -> (String, XrpcLog) {
+        let space = format!("at:space/{PF_DID}/community.lexicon.rss.library/self");
+        spawn_pds(move |call| {
+            let reply = match call.nsid.as_str() {
+                "com.atproto.repo.listRecords" => serde_json::json!({ "records": [] }),
+                "com.atproto.space.listRecords" => {
+                    let records = match call.query.get("collection").map(String::as_str) {
+                        Some(c) if c == lexicon::nsid::SUBSCRIPTION => vec![serde_json::json!({
+                            "collection": c,
+                            "rkey": "priv0",
+                            "cid": "b",
+                            "value": sub_record(PF_SECRET_URL, "Secret Club"),
+                        })],
+                        Some(c) if c == lexicon::nsid::SAVED => held.clone(),
+                        _ => Vec::new(),
+                    };
+                    serde_json::json!({ "records": records })
+                }
+                "com.atproto.space.createRecord" => serde_json::json!({
+                    "uri": format!(
+                        "{space}/{PF_DID}/{}/saved1",
+                        call.body["collection"].as_str().unwrap_or_default()
+                    ),
+                    "cid": "s",
+                }),
+                "com.atproto.space.deleteRecord" => serde_json::json!({}),
+                "com.atproto.space.listSpaces" => personal_space_listing(),
+                other => panic!("unexpected call to {other}"),
+            };
+            (200, reply)
+        })
+        .await
+    }
+
+    /// The private feed's entry `item-1`, linking to [`PF_POST_URL`]. Returns
+    /// its row id.
+    async fn private_post(state: &AppState) -> i64 {
+        let feed_id = private_sub(state).await;
+        store::insert_entries(
+            &state.db,
+            feed_id,
+            &[store::NewEntry {
+                guid: "item-1".into(),
+                url: Some(PF_POST_URL.into()),
+                title: Some("Members only".into()),
+                ..Default::default()
+            }],
+            100,
+        )
+        .await
+        .unwrap();
+        sqlx::query_scalar("SELECT id FROM entries WHERE feed_id = ?1 AND guid = 'item-1'")
+            .bind(feed_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap()
+    }
+
+    /// A saved record, `rkey`, naming [`PF_POST_URL`].
+    fn held_saved(rkey: &str) -> serde_json::Value {
+        let mut saved = Saved::new(PF_POST_URL, "2026-12-01T00:00:00Z");
+        saved.feed_url = Some(PF_SECRET_URL.into());
+        serde_json::json!({
+            "collection": lexicon::nsid::SAVED,
+            "rkey": rkey,
+            "cid": "h",
+            "value": serde_json::to_value(&saved).unwrap(),
+        })
+    }
+
+    /// **Starring a private feed's entry saves it in the space**: one saved
+    /// record naming the real feed URL and the entry's link, no public write,
+    /// and neither token in the logs.
+    #[tokio::test]
+    async fn starring_a_private_entry_saves_it_in_the_space() {
+        let (pds, log) = saved_space_pds(Vec::new()).await;
+        let state = pf_state(&pds, true).await;
+        grant(&state, PF_DID, &granted_with_space(PF_DID)).await;
+        let id = private_post(&state).await;
+
+        let (resp, logs) = logs_of(post_form(
+            &state,
+            PF_DID,
+            &format!("/entries/{id}/star"),
+            "starred=true".into(),
+        ))
+        .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+
+        let created = bodies_of(&log, "com.atproto.space.createRecord");
+        assert_eq!(created.len(), 1, "{created:?}");
+        assert_eq!(created[0]["collection"], lexicon::nsid::SAVED);
+        assert_eq!(created[0]["record"]["url"], PF_POST_URL);
+        assert_eq!(created[0]["record"]["feedUrl"], PF_SECRET_URL);
+        assert_eq!(created[0]["record"]["entryId"], "item-1");
+        assert!(public_writes(&log).is_empty(), "{:?}", public_writes(&log));
+        assert!(!logs.contains("s3cr3t"), "a token reached the logs");
+    }
+
+    /// **A star the space already holds isn't written twice**: an earlier
+    /// write whose answer was lost, or another client's.
+    #[tokio::test]
+    async fn starring_a_private_entry_already_saved_writes_nothing() {
+        let (pds, log) = saved_space_pds(vec![held_saved("3ksaved")]).await;
+        let state = pf_state(&pds, true).await;
+        grant(&state, PF_DID, &granted_with_space(PF_DID)).await;
+        let id = private_post(&state).await;
+        post_form(
+            &state,
+            PF_DID,
+            &format!("/entries/{id}/star"),
+            "starred=true".into(),
+        )
+        .await;
+        let created = bodies_of(&log, "com.atproto.space.createRecord");
+        assert!(created.is_empty(), "{created:?}");
+    }
+
+    /// **Un-starring a private feed's entry deletes its saved records from
+    /// the space**, and nothing public.
+    #[tokio::test]
+    async fn unstarring_a_private_entry_removes_it_from_the_space() {
+        let (pds, log) = saved_space_pds(vec![held_saved("3ksaved")]).await;
+        let state = pf_state(&pds, true).await;
+        grant(&state, PF_DID, &granted_with_space(PF_DID)).await;
+        let id = private_post(&state).await;
+        post_form(
+            &state,
+            PF_DID,
+            &format!("/entries/{id}/star"),
+            "starred=true".into(),
+        )
+        .await;
+        post_form(
+            &state,
+            PF_DID,
+            &format!("/entries/{id}/star"),
+            "starred=false".into(),
+        )
+        .await;
+
+        let deleted = bodies_of(&log, "com.atproto.space.deleteRecord");
+        assert_eq!(deleted.len(), 1, "{deleted:?}");
+        assert_eq!(deleted[0]["collection"], lexicon::nsid::SAVED);
+        assert_eq!(deleted[0]["rkey"], "3ksaved");
+        assert!(public_writes(&log).is_empty(), "{:?}", public_writes(&log));
+    }
+
+    /// **Without a grant a private feed's star stays local**: no space call
+    /// and nothing public.
+    #[tokio::test]
+    async fn without_a_grant_a_private_star_stays_local() {
+        let (pds, log) = saved_space_pds(Vec::new()).await;
+        let state = pf_state(&pds, true).await;
+        let id = private_post(&state).await;
+        post_form(
+            &state,
+            PF_DID,
+            &format!("/entries/{id}/star"),
+            "starred=true".into(),
+        )
+        .await;
+        assert!(bodies_of(&log, "com.atproto.space.createRecord").is_empty());
+        let public = public_writes(&log);
+        assert!(
+            public.iter().all(|b| !b.to_string().contains("s3cr3t")),
+            "{public:?}"
+        );
     }
 
     /// **A private manage row posts to the space and carries no URL**: its
