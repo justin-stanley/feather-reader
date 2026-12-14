@@ -7086,8 +7086,13 @@ async fn import_opml(
                 .or_insert_with(|| folder_uri(&did, &rkey));
         }
     }
+    // **Only a category holding a public feed makes a folder.** A folder is a
+    // public record, so one made for private feeds alone would publish its
+    // name ("Paid newsletters") with nothing public in it. Their entries go
+    // unfiled unless a folder of that name already exists.
     let mut wanted_folders: Vec<String> = feeds
         .iter()
+        .filter(|f| store::FeedUrl::vetted(&f.feed_url, state.config.standard_site).is_ok())
         .filter_map(|f| f.folder.clone())
         .filter(|n| !n.is_empty())
         .collect();
@@ -14489,6 +14494,61 @@ mod tests {
         assert_eq!(created.len(), 1, "{created:?}");
         assert_eq!(created[0]["record"]["url"], PF_SECRET_URL);
         assert_eq!(private_ids(&state).await.len(), 1);
+    }
+
+    /// **A category of private feeds alone makes no public folder**: its name
+    /// would be published with nothing public in it. Its entry goes unfiled;
+    /// a category holding a public feed still gets its folder.
+    #[tokio::test]
+    async fn an_opml_category_of_private_feeds_makes_no_public_folder() {
+        let (pds, log) = writable_space_pds().await;
+        let state = pf_state(&pds, true).await;
+        grant(&state, PF_DID, &granted_with_space(PF_DID)).await;
+        let opml = format!(
+            r#"<?xml version="1.0"?><opml version="2.0"><body>
+            <outline text="Paid newsletters">
+              <outline type="rss" text="Secret Club" xmlUrl="{}"/>
+            </outline>
+            <outline text="News">
+              <outline type="rss" text="Public" xmlUrl="{PF_PUBLIC_URL}"/>
+            </outline>
+            </body></opml>"#,
+            PF_SECRET_URL.replace('&', "&amp;")
+        );
+        let (content_type, body) = opml_multipart(opml.as_bytes());
+        let resp = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/opml")
+                    .header(header::COOKIE, session_cookie(&state, PF_DID, None))
+                    .header("content-type", content_type)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+
+        let public = public_writes(&log);
+        assert!(
+            public
+                .iter()
+                .all(|b| !b.to_string().contains("Paid newsletters")),
+            "the private-only category was published: {public:?}"
+        );
+        assert!(
+            public.iter().any(|b| b.to_string().contains("\"News\"")),
+            "the public category lost its folder: {public:?}"
+        );
+        let created = bodies_of(&log, "com.atproto.space.createRecord");
+        assert_eq!(created.len(), 1, "{created:?}");
+        assert!(
+            created[0]["record"]
+                .get("folder")
+                .is_none_or(|f| f.is_null()),
+            "{created:?}"
+        );
     }
 
     /// **A private manage row posts to the space and carries no URL**: its
