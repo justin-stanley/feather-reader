@@ -14853,6 +14853,127 @@ mod tests {
         assert!(private_cursor_dirty(&state, feed_id).await);
     }
 
+    // ── private feeds: nothing leaks, end to end (§6, PR 5c) ───────────────
+
+    /// **A private feed's whole life leaks nothing.** Add it, load the
+    /// sidebar, read an entry and flush, star it, open the manage and admin
+    /// pages, rename it, unsubscribe. Then every output is checked whole, not
+    /// call site by call site (§6, "the server now holds secrets"):
+    /// - no public write names the feed, its stand-in, its entry or its id;
+    /// - no log line, page or redirect `Location` carries either token.
+    ///
+    /// The first poll fails (the feed's host doesn't resolve here), so the
+    /// failure path and the admin page's failing-feeds table are in it too.
+    #[tokio::test]
+    async fn a_private_feeds_whole_life_leaks_nothing() {
+        let (pds, log) = saved_space_pds(Vec::new()).await;
+        let state = pf_state(&pds, true).await;
+        grant(&state, PF_DID, &granted_with_space(PF_DID)).await;
+        let location = |r: &Response| {
+            r.headers()
+                .get(header::LOCATION)
+                .map(|v| v.to_str().unwrap().to_string())
+                .unwrap_or_default()
+        };
+
+        let ((feed_id, locations, pages), logs) = logs_of(async {
+            let mut locations = Vec::new();
+            let mut pages = String::new();
+            let add = post_form(
+                &state,
+                PF_DID,
+                "/subscriptions",
+                format!("url={}", qenc(PF_SECRET_URL)),
+            )
+            .await;
+            locations.push(location(&add));
+            pages.push_str(&page_at(&state, "/").await.1);
+
+            let feed_id: i64 =
+                sqlx::query_scalar("SELECT feed_id FROM sub_ref WHERE did = ?1 AND private = 1")
+                    .bind(PF_DID)
+                    .fetch_one(&state.db)
+                    .await
+                    .unwrap();
+            store::insert_entries(
+                &state.db,
+                feed_id,
+                &[store::NewEntry {
+                    guid: "item-1".into(),
+                    url: Some(PF_POST_URL.into()),
+                    title: Some("Members only".into()),
+                    ..Default::default()
+                }],
+                100,
+            )
+            .await
+            .unwrap();
+            let entry: i64 = sqlx::query_scalar("SELECT id FROM entries WHERE feed_id = ?1")
+                .bind(feed_id)
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+            for (uri, form) in [
+                (format!("/entries/{entry}/read"), "read=true"),
+                (format!("/entries/{entry}/star"), "starred=true"),
+            ] {
+                let r = post_form(&state, PF_DID, &uri, form.into()).await;
+                locations.push(location(&r));
+            }
+            crate::readstate::flush_did(&state, PF_DID)
+                .await
+                .expect("flush");
+            pages.push_str(&page_at(&state, &format!("/?feed=id:{feed_id}")).await.1);
+            pages.push_str(&page_at(&state, "/manage").await.1);
+            pages.push_str(&page_at(&state, "/admin/metrics").await.1);
+
+            for (uri, form) in [
+                (
+                    "/private-subscriptions/priv0/rename",
+                    "title=Renamed&seen_title=Secret+Club",
+                ),
+                ("/private-subscriptions/priv0/delete", ""),
+            ] {
+                let r = post_form(&state, PF_DID, uri, form.into()).await;
+                locations.push(location(&r));
+            }
+            (feed_id, locations, pages)
+        })
+        .await;
+
+        // This feed's key (its stand-in is `private:<key>`), not the bare
+        // prefix, which could be any page's text. Logs may name a stand-in
+        // by design (§3.7), so they're checked for the token only.
+        let keys = crate::private_feed::PrivateUrlKeys::from_config(&state.config).unwrap();
+        let url_key = keys.url_key(PF_SECRET_URL);
+
+        // Every public write, whole.
+        let public = serde_json::to_string(&public_writes(&log)).unwrap();
+        for needle in [
+            "s3cr3t",
+            "private.example",
+            &url_key[..16],
+            "Members only",
+            &format!("id:{feed_id}"),
+        ] {
+            assert!(
+                !public.contains(needle),
+                "a public write carries {needle:?}: {public}"
+            );
+        }
+        // The space did get them, so the run went where it should.
+        assert!(!bodies_of(&log, "com.atproto.space.createRecord").is_empty());
+        assert!(!bodies_of(&log, "com.atproto.space.putRecord").is_empty());
+
+        // Every log line, page and redirect.
+        assert!(!logs.contains("s3cr3t"), "a token reached the logs");
+        for l in &locations {
+            assert!(!l.contains("s3cr3t"), "a token in a redirect: {l}");
+        }
+        assert!(!pages.contains("s3cr3t"), "a token in a page");
+        assert!(!pages.contains(&url_key[..16]), "a stand-in on a page");
+    }
+
     // ── private feeds: the OPML export (§3.7, PR 5c) ──────────────────────
 
     /// `GET /opml/export` as [`PF_DID`].
@@ -14920,8 +15041,8 @@ mod tests {
     const PF_POST_URL: &str = "https://private.example/post/1?token=s3cr3t-post";
 
     /// A PDS whose space holds `priv0` (a subscription to [`PF_SECRET_URL`])
-    /// and `held` saved records, and accepts every create and delete; its
-    /// public repo is empty.
+    /// and `held` saved records, each listed only under its own collection,
+    /// and accepts every write; its public repo is empty.
     async fn saved_space_pds(held: Vec<serde_json::Value>) -> (String, XrpcLog) {
         let space = format!("at:space/{PF_DID}/community.lexicon.rss.library/self");
         spawn_pds(move |call| {
@@ -14948,7 +15069,30 @@ mod tests {
                     "cid": "s",
                 }),
                 "com.atproto.space.deleteRecord" => serde_json::json!({}),
+                "com.atproto.space.getRecord" => serde_json::json!({
+                    "uri": format!("{space}/{PF_DID}/{}/priv0", lexicon::nsid::SUBSCRIPTION),
+                    "cid": "b",
+                    "value": sub_record(PF_SECRET_URL, "Secret Club"),
+                }),
+                "com.atproto.space.putRecord" => serde_json::json!({
+                    "uri": format!(
+                        "{space}/{PF_DID}/{}/{}",
+                        call.body["collection"].as_str().unwrap_or_default(),
+                        call.body["rkey"].as_str().unwrap_or_default()
+                    ),
+                    "cid": "p",
+                }),
                 "com.atproto.space.listSpaces" => personal_space_listing(),
+                // Public writes are answered, not refused, so a test that
+                // asserts there are none sees them in the log.
+                "com.atproto.repo.applyWrites" => serde_json::json!({ "results": [] }),
+                "com.atproto.repo.createRecord" | "com.atproto.repo.putRecord" => {
+                    serde_json::json!({
+                        "uri": format!("at://{PF_DID}/{}/pubx", lexicon::nsid::SUBSCRIPTION),
+                        "cid": "e",
+                    })
+                }
+                "com.atproto.repo.deleteRecord" => serde_json::json!({}),
                 other => panic!("unexpected call to {other}"),
             };
             (200, reply)
