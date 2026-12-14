@@ -139,6 +139,91 @@ impl PrivateSubscription {
     }
 }
 
+impl sealed::Sealed for PrivateReadState {}
+impl SpaceRecord for PrivateReadState {}
+
+/// A [`ReadState`] for the reader's private-feeds space: the one read state
+/// the space writers take.
+///
+/// Built only under a grant that covers read state, and never for a stand-in
+/// (`private:<url_key>`), which no other reader could match to its feed. Its
+/// `feedUrl` is the secret, so it has no `Debug`.
+///
+/// ```compile_fail,E0423
+/// use feather_reader::lexicon::ReadState;
+/// use feather_reader::vetted::PrivateReadState;
+///
+/// let record = ReadState::new("https://example.com/feed.xml?token=x", None, "2026-01-01T00:00:00Z");
+/// let private = PrivateReadState(record);
+/// ```
+#[derive(Serialize, Clone)]
+#[serde(transparent)]
+pub struct PrivateReadState(ReadState);
+
+impl PrivateReadState {
+    /// `record`, for the space `grant` lets this reader write read state to.
+    pub fn new(grant: &crate::oauth::scope::SpaceGrant, record: ReadState) -> Result<Self> {
+        if !grant.covers(crate::lexicon::nsid::READ_STATE) {
+            bail!("the space grant doesn't cover read state");
+        }
+        if crate::private_feed::is_stand_in(&record.feed_url) {
+            bail!("a read-state record names a stand-in, not its feed");
+        }
+        Ok(Self(record))
+    }
+
+    pub fn record(&self) -> &ReadState {
+        &self.0
+    }
+}
+
+impl sealed::Sealed for PrivateSaved {}
+impl SpaceRecord for PrivateSaved {}
+
+/// A [`Saved`] for the reader's private-feeds space: the one saved record the
+/// space writers take.
+///
+/// Built only under a grant that covers saved entries, with `url` an http(s)
+/// link as for a public one, and `feedUrl` the feed's real URL, never a
+/// stand-in. Both can carry a private feed's secret, so it has no `Debug`.
+///
+/// ```compile_fail,E0423
+/// use feather_reader::lexicon::Saved;
+/// use feather_reader::vetted::PrivateSaved;
+///
+/// let saved = Saved::new("https://example.com/post", "2026-01-01T00:00:00Z");
+/// let private = PrivateSaved(saved);
+/// ```
+#[derive(Serialize, Clone)]
+#[serde(transparent)]
+pub struct PrivateSaved(Saved);
+
+impl PrivateSaved {
+    /// `saved`, for the space `grant` lets this reader write saved entries to.
+    pub fn new(grant: &crate::oauth::scope::SpaceGrant, saved: &Saved) -> Result<Self> {
+        if !grant.covers(crate::lexicon::nsid::SAVED) {
+            bail!("the space grant doesn't cover saved entries");
+        }
+        if saved
+            .feed_url
+            .as_deref()
+            .is_some_and(crate::private_feed::is_stand_in)
+        {
+            bail!("a saved record names a stand-in, not its feed");
+        }
+        let Some(url) = crate::net::safe_link(&saved.url) else {
+            bail!("refusing a saved record whose url is not http(s)");
+        };
+        let mut out = saved.clone();
+        out.url = url;
+        Ok(Self(out))
+    }
+
+    pub fn record(&self) -> &Saved {
+        &self.0
+    }
+}
+
 /// Arbitrary JSON for `examples/oauth_spike.rs`, which round-trips a record
 /// through a scratch collection to prove the OAuth write path works.
 ///
