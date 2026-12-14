@@ -575,9 +575,35 @@ fn available_disk_bytes(path: &std::path::Path) -> Option<u64> {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
     let target = dir.unwrap_or_else(|| std::path::Path::new("."));
     let cstr = std::ffi::CString::new(target.as_os_str().as_bytes()).ok()?;
-    // SAFETY: `stat` is written by statvfs on success; we only read it after a 0
-    // return. `cstr` is a valid NUL-terminated C string for the duration.
+    // SAFETY: `mem::zeroed::<T>` requires the all-zero bit pattern to be a
+    // valid `T` (std docs).
+    // - DEPENDENCY LEMMA: on every target we build for, `libc::statvfs`
+    //   (libc 0.2) is a `repr(C)` struct whose fields are integers, arrays of
+    //   integers, or (glibc's reserved fields) libc's `Padding<T>`, a
+    //   `repr(transparent)` wrapper over `MaybeUninit<T>`. There are no
+    //   references, pointers, `NonZero*` or enums.
+    // - AXIOM: zero is a valid value of every integer type (Reference,
+    //   validity of integers), and `MaybeUninit<T>` accepts any bytes (std
+    //   docs); so are arrays and structs made only of them.
+    // So `stat` is a valid `statvfs`.
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: POSIX `statvfs(path, buf)` requires `path` to point to a
+    // NUL-terminated string readable for the call, and `buf` to point to
+    // writable storage for one `struct statvfs`; it keeps neither pointer
+    // after it returns.
+    // - `path`: by std's `CString::as_ptr`, the pointer is NUL-terminated and
+    //   valid while `cstr` is alive; `cstr` is a local that lives until the
+    //   end of this function, past the call.
+    // - `buf`: `&mut stat` is an exclusive borrow of a live local, so it is
+    //   non-null, aligned for `statvfs` and writable for
+    //   `size_of::<statvfs>()` bytes (type fact), and nothing else aliases it
+    //   during the call.
+    // - DEPENDENCY LEMMA: libc's declarations of `statvfs` and the function
+    //   match the platform ABI.
+    // After the call `stat` is still a valid value: every field type accepts
+    // any value the call can write, and a call that fails may leave it as it
+    // was. Its contents are used only when `rc == 0`, which is about
+    // correctness, not safety.
     let rc = unsafe { libc::statvfs(cstr.as_ptr(), &mut stat) };
     if rc != 0 {
         return None;
