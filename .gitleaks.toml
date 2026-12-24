@@ -7,7 +7,7 @@
 [extend]
 useDefault = true
 
-[allowlist]
+[[allowlists]]
 description = "feather-reader false-positive allowlist"
 
 # Paths that legitimately contain secret-SHAPED but non-secret material:
@@ -37,4 +37,17 @@ regexes = [
   # src/feed.rs unit tests that assert private-feed-URL credential REDACTION
   # (?auth=/?token= query params). Not a real credential.
   '''Zm9vYmFyc2VjcmV0dG9rZW4''',
+]
+
+# Private-feed test fixtures (feat/spaces-*): feed URLs carrying a ?token= or
+# ?key= query on RFC 2606/6761 reserved test domains, used by the tests that
+# check private feed URLs are redacted, plus the obvious placeholder URL key.
+# Matched on the whole line so only these domains are excused, not the rule.
+[[allowlists]]
+description = "private-feed test fixtures on reserved test domains"
+regexTarget = "line"
+regexes = [
+  '''https?://private(-feed)?\.(example|invalid|test)(:\{port\})?/''',
+  '''"GET /feed\.xml\?tok''',
+  '''0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef''',
 ]
