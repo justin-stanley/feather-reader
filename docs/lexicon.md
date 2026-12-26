@@ -16,10 +16,12 @@ written from it alone, agrees with FeatherReader about what every record means.
   strings, except where this document says the value has been normalised first.
 - **`$type`** is the record's NSID. A record missing it is read as if it carried
   the collection's NSID.
-- **Unknown fields.** A folder record written back by FeatherReader keeps every
-  field it did not understand (`Folder::extra`). Subscription, saved and
-  readState records are rewritten from the fields FeatherReader knows; a field
-  another client added to those is not preserved. (Open question below.)
+- **Unknown fields.** A folder or subscription record written back by
+  FeatherReader keeps every field it did not understand (`Folder::extra`,
+  `Subscription::extra`). A saved record is only created and deleted, never
+  rewritten. A readState record is rewritten from the fields FeatherReader
+  knows; a field another client added to it is not preserved. (Open question
+  below.)
 - **Records are public.** Anyone can read them without a session, and a PDS
   retains deleted records in its history. Nothing secret goes into any of them.
 
@@ -238,7 +240,8 @@ lost until that client next merges.
   authority. Whether to propose it there or move to a domain the author
   controls is undecided; nothing here depends on the answer, and no record
   changes until it is made.
-- **Unknown fields** on subscription, saved and readState records are not
-  preserved by FeatherReader (folder records are).
+- **Unknown fields** on readState records are not preserved by FeatherReader:
+  each flush rewrites the record. Subscription and folder records keep theirs
+  through a rename (#272, #268), and a saved record is never rewritten.
 - **String bounds.** `subscription.title`, `folder.name` and `saved.title` have
   no `maxLength` because FeatherReader does not bound them on write.
