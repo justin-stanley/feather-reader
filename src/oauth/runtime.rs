@@ -62,6 +62,7 @@ impl OauthRuntime {
     pub fn new(cfg: &crate::config::Config) -> Result<Self> {
         let dev = is_loopback_url(&cfg.public_url);
         let client = ClientConfig::new(&cfg.public_url, &cfg.oauth.scope, dev)
+            .and_then(|c| c.with_private_feeds(cfg.private_feeds))
             .context("building the OAuth client identity")?;
         let client_id = super::metadata::client_id(&client);
         let auth_method = AuthMethod::negotiate(dev);

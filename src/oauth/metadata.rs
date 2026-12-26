@@ -23,6 +23,8 @@
 use anyhow::{bail, Context as _, Result};
 use serde_json::{json, Value};
 
+use super::scope::{self, ScopeRequest};
+
 /// Everything the client documents are derived from.
 ///
 /// Fields are private and the only constructor is [`ClientConfig::new`], so a
@@ -32,10 +34,13 @@ use serde_json::{json, Value};
 pub struct ClientConfig {
     /// Public base URL of the app, e.g. `https://feather-reader.com`.
     public_url: String,
-    /// The OAuth scope string requested at authorize time.
+    /// The base scope: what a plain sign-in requests.
     scope: String,
     /// Localhost development client (no PKI) rather than a confidential client.
     dev: bool,
+    /// Whether the client may also request [`scope::PRIVATE_FEEDS_SCOPE`]
+    /// (`FEATHERREADER_PRIVATE_FEEDS`).
+    private_feeds: bool,
 }
 
 impl ClientConfig {
@@ -95,12 +100,56 @@ impl ClientConfig {
             public_url: origin,
             scope: scope.to_string(),
             dev,
+            private_feeds: false,
         })
     }
 
-    /// The requested scope, as sent in PAR and stored on the pending row.
-    pub fn scope_str(&self) -> &str {
-        &self.scope
+    /// Let this client request private feeds as well.
+    ///
+    /// Refused when the base scope already names a space, or a permission set
+    /// that could grant one: the configured `FEATHERREADER_OAUTH_SCOPE` would
+    /// then carry a second, unvetted space grant into the metadata beside
+    /// [`scope::PRIVATE_FEEDS_SCOPE`]. Prefixes are compared ignoring case.
+    pub fn with_private_feeds(mut self, on: bool) -> Result<Self> {
+        let names_a_space = |t: &str| {
+            ["space:", "include:"].iter().any(|p| {
+                t.get(..p.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(p))
+            })
+        };
+        if on && self.scope.split_whitespace().any(names_a_space) {
+            bail!(
+                "FEATHERREADER_OAUTH_SCOPE must not name a space while \
+                 FEATHERREADER_PRIVATE_FEEDS is on, got {:?}",
+                self.scope
+            );
+        }
+        self.private_feeds = on;
+        Ok(self)
+    }
+
+    /// What the client metadata (and the dev `client_id`) says the client may
+    /// request: the base scope, plus the space while the flag is on.
+    pub fn metadata_scope(&self) -> String {
+        if self.private_feeds {
+            format!("{} {}", self.scope, scope::PRIVATE_FEEDS_SCOPE)
+        } else {
+            self.scope.clone()
+        }
+    }
+
+    /// The scope one authorization request asks for, as sent in PAR and
+    /// stored on the pending row. Private feeds can't be requested while the
+    /// flag is off: the metadata doesn't list them, so the PDS would refuse.
+    pub fn request_scope(&self, request: ScopeRequest) -> Result<String> {
+        match request {
+            ScopeRequest::Base => Ok(self.scope.clone()),
+            ScopeRequest::PrivateFeeds if self.private_feeds => Ok(self.metadata_scope()),
+            ScopeRequest::PrivateFeeds => bail!(
+                "private feeds can't be requested while FEATHERREADER_PRIVATE_FEEDS is off: \
+                 the client metadata doesn't list the space scope"
+            ),
+        }
     }
 
     /// The public base URL without a trailing slash, so the path joins below
@@ -137,7 +186,7 @@ pub fn client_id(cfg: &ClientConfig) -> String {
     }
     let query = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("redirect_uri", &redirect_uri(cfg))
-        .append_pair("scope", &cfg.scope)
+        .append_pair("scope", &cfg.metadata_scope())
         .finish();
     format!("http://localhost?{query}")
 }
@@ -148,7 +197,7 @@ pub fn client_metadata(cfg: &ClientConfig) -> Value {
         "client_id": client_id(cfg),
         "client_name": if cfg.dev { "FeatherReader (dev)" } else { "FeatherReader" },
         "redirect_uris": [redirect_uri(cfg)],
-        "scope": cfg.scope,
+        "scope": cfg.metadata_scope(),
         // `refresh_token` is required: without it the client cannot refresh and
         // every session dies at access-token expiry.
         "grant_types": ["authorization_code", "refresh_token"],
@@ -395,5 +444,103 @@ mod tests {
         let doc = client_metadata(&dev());
         assert_eq!(doc["redirect_uris"][0], redirect_uri(&dev()));
         assert_eq!(doc["client_id"], client_id(&dev()));
+    }
+
+    // ── private feeds (FEATHERREADER_PRIVATE_FEEDS) ──────────────────────────
+
+    fn widened() -> String {
+        format!("atproto transition:generic {}", scope::PRIVATE_FEEDS_SCOPE)
+    }
+
+    /// **Flag off, nothing changes.** The published scope and the dev
+    /// `client_id` are exactly today's, so existing grants and the dev client
+    /// identity are untouched.
+    #[test]
+    fn with_the_flag_off_the_metadata_scope_is_the_base_scope() {
+        for cfg in [prod(), dev(), prod().with_private_feeds(false).unwrap()] {
+            assert_eq!(client_metadata(&cfg)["scope"], "atproto transition:generic");
+            assert!(!client_id(&cfg).contains("space"), "{}", client_id(&cfg));
+        }
+    }
+
+    #[test]
+    fn with_the_flag_on_the_metadata_lists_the_space() {
+        let cfg = prod().with_private_feeds(true).unwrap();
+        assert_eq!(client_metadata(&cfg)["scope"], widened());
+        // The production client_id is the document's URL, so it doesn't move.
+        assert_eq!(client_id(&cfg), client_id(&prod()));
+    }
+
+    /// The dev `client_id` embeds the scope, so the flag makes it a different
+    /// dev client. Accepted in §3.1; pinned here so it stays a known effect.
+    #[test]
+    fn with_the_flag_on_the_dev_client_id_carries_the_space() {
+        let cfg = dev().with_private_feeds(true).unwrap();
+        let id = client_id(&cfg);
+        assert_ne!(id, client_id(&dev()));
+        let scope = url::Url::parse(&id)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "scope")
+            .map(|(_, v)| v.into_owned());
+        assert_eq!(scope, Some(widened()));
+        assert_eq!(client_metadata(&cfg)["client_id"], id);
+    }
+
+    /// A plain sign-in asks for the base scope whatever the flag says: the
+    /// space is only requested by the opt-in.
+    #[test]
+    fn a_base_request_never_asks_for_the_space() {
+        for cfg in [prod(), prod().with_private_feeds(true).unwrap()] {
+            assert_eq!(
+                cfg.request_scope(ScopeRequest::Base).unwrap(),
+                "atproto transition:generic"
+            );
+        }
+    }
+
+    #[test]
+    fn a_private_feeds_request_asks_for_the_space_only_with_the_flag() {
+        let on = prod().with_private_feeds(true).unwrap();
+        assert_eq!(
+            on.request_scope(ScopeRequest::PrivateFeeds).unwrap(),
+            widened()
+        );
+        let err = prod()
+            .request_scope(ScopeRequest::PrivateFeeds)
+            .expect_err("the metadata doesn't list the space, so the PDS would refuse it");
+        assert!(
+            format!("{err:#}").contains("FEATHERREADER_PRIVATE_FEEDS"),
+            "the error must name the flag: {err:#}"
+        );
+    }
+
+    /// An operator scope that already names a space can't be combined with
+    /// the flag: the metadata would carry two space tokens, one unvetted.
+    #[test]
+    fn a_configured_space_scope_is_refused_with_the_flag_on() {
+        for extra in [
+            "space:community.lexicon.rss.library",
+            "Space:community.lexicon.rss.library",
+            "SPACE:anything",
+            "include:community.lexicon.rss.permissions",
+            "INCLUDE:x.y.z",
+        ] {
+            let cfg = ClientConfig::new(
+                "https://feather-reader.com",
+                &format!("atproto transition:generic {extra}"),
+                false,
+            )
+            .unwrap();
+            assert!(cfg.with_private_feeds(true).is_err(), "{extra}");
+        }
+        // Off, the operator's scope is theirs to set, as before.
+        let cfg = ClientConfig::new(
+            "https://feather-reader.com",
+            "atproto transition:generic space:community.lexicon.rss.library",
+            false,
+        )
+        .unwrap();
+        assert!(cfg.with_private_feeds(false).is_ok());
     }
 }
