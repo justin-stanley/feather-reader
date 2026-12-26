@@ -223,6 +223,34 @@ pub async fn private_feed_row(
         .context("reading a private feed row back")
 }
 
+/// What a private write needs (§3.4): the flag on, the keys configured, and a
+/// grant that covers subscriptions. Without it a private feed is refused as it
+/// always was, and a private feed's read state and stars stay local.
+pub struct PrivateWrites {
+    pub grant: crate::oauth::scope::SpaceGrant,
+    pub keys: PrivateUrlKeys,
+    pub space: crate::oauth::space::SpaceRef,
+}
+
+impl PrivateWrites {
+    /// `did`'s, or `None` if any part is missing.
+    pub async fn of(state: &crate::AppState, did: &str) -> Option<Self> {
+        let runtime = state
+            .oauth
+            .as_deref()
+            .filter(|_| state.config.private_feeds)?;
+        let keys = PrivateUrlKeys::from_config(&state.config)?;
+        let session = crate::oauth::store::get_session(&state.db, &runtime.codec, did)
+            .await
+            .ok()
+            .flatten()?;
+        let grant = crate::oauth::scope::SpaceGrant::parse(&session.granted_scope, did)
+            .filter(|g| g.covers(crate::lexicon::nsid::SUBSCRIPTION))?;
+        let space = crate::oauth::space::SpaceRef::personal(did).ok()?;
+        Some(Self { grant, keys, space })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

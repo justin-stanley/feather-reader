@@ -38,6 +38,129 @@ use crate::AppState;
 /// (`pds_created` false) are written, and the rest stay dirty for the next
 /// round.
 pub async fn flush_did(state: &AppState, did: &str) -> anyhow::Result<()> {
+    // Each on its own: one failing never holds back the other.
+    let private = flush_private(state, did).await;
+    let public = flush_public(state, did).await;
+    public.and(private)
+}
+
+/// The private half of [`flush_did`] (§3.4): a private feed's dirty cursors,
+/// written to the reader's space with the real URL, merged with what the space
+/// holds exactly as the public flush merges with the repo.
+///
+/// **The merge runs on stand-ins.** Local cursors and entries key on the
+/// stand-in, so the space's records are read in with their `feedUrl` swapped
+/// for it, and only the record written out carries the real one. Every merge
+/// rule is the public flush's own.
+///
+/// **Nothing is written without the listing**: a write here replaces the
+/// record, so writing unmerged would erase reads made elsewhere (#246). With
+/// no grant, or the flag off, the cursors stay dirty. Spaces have no
+/// `applyWrites` yet (§5), so it's one `putRecord` per feed, stopping at the
+/// first failure. Logged by feed id, never by URL or rkey (a hash of the URL).
+async fn flush_private(state: &AppState, did: &str) -> anyhow::Result<()> {
+    let cursors: Vec<ReadCursor> = store::dirty_cursors(&state.db, did)
+        .await?
+        .into_iter()
+        .filter(|c| crate::private_feed::is_stand_in(&c.feed_url))
+        .collect();
+    if cursors.is_empty() {
+        return Ok(());
+    }
+    let Some(w) = crate::private_feed::PrivateWrites::of(state, did).await else {
+        return Ok(());
+    };
+    if !w.grant.covers(crate::lexicon::nsid::READ_STATE) {
+        return Ok(());
+    }
+    let listing = state
+        .repo()
+        .space_list_records(did, &w.space, crate::lexicon::nsid::READ_STATE)
+        .await
+        .map_err(|err| err.context("listing private read state; the cursors stay dirty"))?;
+    let (remote, rkeys) = Remote::from_space(state, &w.keys, &listing).await;
+    import_into_clean_cursors(state, did, &remote).await;
+
+    let mut flushed = 0usize;
+    for cursor in cursors {
+        let feed = match sqlx::query_as::<_, store::Feed>("SELECT * FROM feeds WHERE url = ?1")
+            .bind(&cursor.feed_url)
+            .fetch_optional(&state.db)
+            .await
+        {
+            Ok(Some(feed)) => feed,
+            Ok(None) => continue,
+            Err(err) => {
+                warn!(%did, %err, "private read-state flush: could not read a feed row; skipping it");
+                continue;
+            }
+        };
+        let real = match feed.fetch_url(Some(&w.keys)) {
+            Ok(url) => url.into_owned(),
+            Err(err) => {
+                warn!(%did, feed_id = feed.id, %err, "private read-state flush: could not open a feed's url; skipping it");
+                continue;
+            }
+        };
+        let theirs = remote.record_for(&read_state_rkey(&cursor.feed_url), &cursor.feed_url);
+        let mut carry = Carry::default();
+        let mut cursor = cursor;
+        if let Some(theirs) = theirs {
+            (cursor, carry) = merge_remote(state, did, cursor, theirs).await;
+        }
+        let cursor = compact_if_large(state, did, cursor).await;
+        let mut record = match read_state_record(
+            state,
+            &cursor,
+            theirs.and_then(|t| t.read_through.as_deref()),
+            &carry,
+        )
+        .await
+        {
+            Ok(record) => record,
+            Err(err) => {
+                warn!(%did, feed_id = feed.id, %err, "private read-state flush: could not map entry ids to item ids; skipping it");
+                continue;
+            }
+        };
+        record.feed_url = real.clone();
+        let record = crate::vetted::PrivateReadState::new(&w.grant, record)?;
+        // The key another client already uses for it, else ours.
+        let rkey = rkeys
+            .get(&cursor.feed_url)
+            .cloned()
+            .unwrap_or_else(|| read_state_rkey(&real));
+        if let Err(err) = state
+            .repo()
+            .space_put_read_state(
+                did,
+                &w.space,
+                crate::lexicon::nsid::READ_STATE,
+                &rkey,
+                &record,
+            )
+            .await
+        {
+            // The error isn't passed on: the server's message can quote the
+            // record it refused, and the caller logs it.
+            let regrant = crate::oauth::space::needs_reauthorization(&err);
+            warn!(%did, feed_id = feed.id, flushed, regrant, "private read-state flush: a space write failed; stopping");
+            anyhow::bail!(
+                "private read-state flush: a space write failed (feed {})",
+                feed.id
+            );
+        }
+        settle(state, did, &cursor).await;
+        flushed += 1;
+    }
+    if flushed > 0 {
+        info!(%did, feeds = flushed, "private read-state flush: flushed dirty cursors to the space");
+    }
+    Ok(())
+}
+
+/// The public half of [`flush_did`].
+async fn flush_public(state: &AppState, did: &str) -> anyhow::Result<()> {
     let cursors = store::dirty_cursors(&state.db, did).await?;
     if cursors.is_empty() {
         return Ok(());
@@ -241,6 +364,46 @@ impl Remote {
             rkeys,
             records: parsed,
         }
+    }
+
+    /// A space listing, read in under stand-ins: each record's `feedUrl` is
+    /// swapped for its private row's stand-in and keyed as a stand-in's
+    /// cursor is, so the merge finds it. Also returns each stand-in's key in
+    /// the space, so the write replaces that record rather than making a
+    /// second. A record for a feed with no private row here is left out;
+    /// nothing local could merge with it. Named by rkey only in logs.
+    async fn from_space(
+        state: &AppState,
+        keys: &crate::private_feed::PrivateUrlKeys,
+        records: &[crate::oauth::space::SpaceRecord],
+    ) -> (Self, HashMap<String, String>) {
+        let mut remote = Self {
+            rkeys: HashSet::new(),
+            records: HashMap::new(),
+        };
+        let mut space_rkeys = HashMap::new();
+        for record in records {
+            let Ok(mut rs) = record.parse::<ReadState>() else {
+                warn!(rkey = %record.rkey, "private read-state flush: an unparseable record; not merged");
+                continue;
+            };
+            let row = match crate::private_feed::find_private_feed(&state.db, keys, &rs.feed_url)
+                .await
+            {
+                Ok(Some(row)) => row,
+                Ok(None) => continue,
+                Err(err) => {
+                    warn!(rkey = %record.rkey, %err, "private read-state flush: could not look up a record's feed; not merged");
+                    continue;
+                }
+            };
+            rs.feed_url = row.url;
+            let rkey = read_state_rkey(&rs.feed_url);
+            space_rkeys.insert(rs.feed_url.clone(), record.rkey.clone());
+            remote.rkeys.insert(rkey.clone());
+            remote.records.insert(rkey, rs);
+        }
+        (remote, space_rkeys)
     }
 
     /// The record at `rkey`, if it is about `feed_url` — a hash collision
