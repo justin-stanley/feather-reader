@@ -14414,6 +14414,88 @@ mod tests {
         assert!(!logs.contains("s3cr3t"), "the token reached the logs");
     }
 
+    /// **A refused private write doesn't log the token**, though the server's
+    /// refusal quotes the record: add, rename and OPML import each log the
+    /// failure, and none of them the URL.
+    #[tokio::test]
+    async fn a_refused_private_write_does_not_log_the_servers_text() {
+        let space = format!("at:space/{PF_DID}/community.lexicon.rss.library/self");
+        let (pds, log) = spawn_pds(move |call| {
+            let sub = lexicon::nsid::SUBSCRIPTION;
+            match call.nsid.as_str() {
+                "com.atproto.repo.listRecords" | "com.atproto.space.listRecords" => {
+                    (200, serde_json::json!({ "records": [] }))
+                }
+                "com.atproto.space.listSpaces" => (200, personal_space_listing()),
+                "com.atproto.space.getRecord" => (
+                    200,
+                    serde_json::json!({
+                        "uri": format!("{space}/{PF_DID}/{sub}/priv0"),
+                        "cid": "b",
+                        "value": sub_record(PF_SECRET_URL, "Secret Club"),
+                    }),
+                ),
+                "com.atproto.space.createRecord" | "com.atproto.space.putRecord" => (
+                    400,
+                    serde_json::json!({
+                        "error": "InvalidRequest",
+                        "message": format!("Invalid record: {}", call.body["record"]),
+                    }),
+                ),
+                other => panic!("unexpected call to {other}"),
+            }
+        })
+        .await;
+        let state = pf_state(&pds, true).await;
+        grant(&state, PF_DID, &granted_with_space(PF_DID)).await;
+        let opml = format!(
+            r#"<?xml version="1.0"?><opml version="2.0"><body>
+            <outline type="rss" text="Secret Club" xmlUrl="{PF_SECRET_URL}"/>
+            </body></opml>"#
+        );
+        let (content_type, body) = opml_multipart(opml.as_bytes());
+
+        let ((), logs) = logs_of(async {
+            for (uri, form) in [
+                ("/subscriptions", format!("url={}", qenc(PF_SECRET_URL))),
+                (
+                    "/private-subscriptions/priv0/rename",
+                    "title=Renamed&seen_title=Secret+Club".into(),
+                ),
+            ] {
+                let resp = post_form(&state, PF_DID, uri, form).await;
+                assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+            }
+            let resp = router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/opml")
+                        .header(header::COOKIE, session_cookie(&state, PF_DID, None))
+                        .header("content-type", content_type)
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        })
+        .await;
+
+        // Each write was sent, refused and logged, so the check has something
+        // to look at.
+        assert_eq!(bodies_of(&log, "com.atproto.space.createRecord").len(), 2);
+        assert_eq!(bodies_of(&log, "com.atproto.space.putRecord").len(), 1);
+        for line in [
+            "could not write a private subscription to the space",
+            "could not rename a private subscription",
+            "OPML import's private space write failed",
+        ] {
+            assert!(logs.contains(line), "no log line {line:?}");
+        }
+        assert!(!logs.contains("s3cr3t"), "a token reached the logs");
+    }
+
     /// **Unsubscribing a private feed deletes its space record**, and nothing
     /// public.
     #[tokio::test]
