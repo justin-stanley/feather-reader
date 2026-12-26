@@ -1907,7 +1907,13 @@ async fn normalize_entries(
                     Err(why) => {
                         tracing::warn!(
                             feed = %feed_url,
-                            entry = %entry.guid,
+                            // A guid is often the entry's link, and a paid
+                            // feed's links can carry its token.
+                            entry = %if crate::private_feed::is_stand_in(feed_url) {
+                                "<private entry>"
+                            } else {
+                                entry.guid.as_str()
+                            },
                             raw_bytes = body.len(),
                             timeout = ?limits.timeout,
                             ?why,
@@ -2100,7 +2106,9 @@ async fn poll_feed_keyed(
 
     // --- normalize + sanitize ------------------------------------------------
     let Some((entries, sanitize_timed_out)) =
-        normalize_entries(&target, &parsed.entries, limits).await
+        // By the row's own name, never `target`: it is only a key and a log
+        // field there, and for a private row `target` is the secret.
+        normalize_entries(&feed.url, &parsed.entries, limits).await
     else {
         // Every permit is held by other feeds' abandoned sanitizes: store
         // nothing from this poll (not even its validators) and blame nothing.
@@ -5753,6 +5761,91 @@ mod private_poll_tests {
             .await
             .unwrap();
         assert_eq!(entries, 1);
+    }
+
+    /// **A slow body doesn't put the private URL in the log.** The give-ups in
+    /// [`normalize_entries`] name the feed, and one names the
+    /// entry, whose guid is often its link and can carry the token too.
+    #[tokio::test]
+    async fn a_private_feeds_slow_body_is_logged_without_its_url() {
+        use tokio::sync::Semaphore;
+        use tracing::instrument::WithSubscriber as _;
+
+        #[derive(Clone, Default)]
+        struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let rss = br#"<?xml version="1.0"?><rss version="2.0"><channel><title>Private</title>
+<link>https://private.example/</link>
+<item><title>One</title><guid>https://private.example/1?token=s3cr3t-guid</guid>
+<description>slow</description></item></channel></rss>"#;
+        let (base, _) = crate::net::tests::serve_json_capturing(rss.to_vec()).await;
+        let port: u16 = base
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .trim_end_matches('/')
+            .parse()
+            .unwrap();
+        crate::net::test_host_override(
+            "private.test",
+            std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        );
+        let pool = crate::store::init_url("sqlite::memory:").await.unwrap();
+        crate::store::init_schema(&pool).await.unwrap();
+        let url = format!("http://private.test:{port}/feed.xml?token=s3cr3t-0123456789");
+        let feed = private_row(&pool, &url).await;
+        let client = build_client().unwrap();
+        let keys = PrivateUrlKeys::new(KEY).unwrap();
+
+        let in_flight: &'static InFlight = Box::leak(Box::new(InFlight::new()));
+        let limits = |permits: usize| SanitizeLimits {
+            permits: Box::leak(Box::new(Semaphore::new(permits))),
+            reserve: Box::leak(Box::new(Semaphore::new(0))),
+            reserve_max_bytes: 0,
+            in_flight,
+            timeout: Duration::from_millis(100),
+            starvation: Box::leak(Box::new(Starvation::new())),
+            sanitize: |raw| {
+                std::thread::sleep(Duration::from_secs(3));
+                raw.to_string()
+            },
+        };
+        let buf = Buf::default();
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        async {
+            // No permit, then a timeout, then the abandoned one still running.
+            for permits in [0, 1, 1] {
+                poll_feed_keyed(&pool, &client, &feed, Some(&keys), 100, limits(permits))
+                    .await
+                    .unwrap();
+            }
+        }
+        .with_subscriber(subscriber)
+        .await;
+
+        let logs = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        for line in [
+            "no sanitize permit came free in time",
+            "an entry body was not sanitized in time",
+            "StillRunning",
+        ] {
+            assert!(logs.contains(line), "no log line {line:?}: {logs}");
+        }
+        assert!(!logs.contains("s3cr3t"), "a token reached the logs: {logs}");
     }
 
     /// The same URL in a PUBLIC row is still refused by the poller's privacy
