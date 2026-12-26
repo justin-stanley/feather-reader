@@ -8,7 +8,7 @@
 //!   with `skey=self` and the `com.atproto.personalspace.policy` policy.
 //! * A record in it is `at:space/<did>/<type>/<skey>/<repo>/<collection>/<rkey>`.
 //!   **It is not an `at://` URI and is never accepted where one is expected:**
-//!   anything that takes one goes through [`crate::atproto::strip_at_prefix`],
+//!   anything that takes one goes through `crate::atproto::strip_at_prefix`,
 //!   which refuses this scheme.
 //! * A space `listRecords` lists `{rkey, collection, cid, value}`, with no `uri`,
 //!   unlike the public one; hence [`SpaceRecord`] rather than
