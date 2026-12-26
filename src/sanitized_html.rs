@@ -214,8 +214,18 @@ fn thread_cpu_time() -> Option<Duration> {
             tv_sec: 0,
             tv_nsec: 0,
         };
-        // SAFETY: `clock_gettime` writes one `timespec` through a valid,
-        // exclusively borrowed pointer and keeps nothing.
+        // SAFETY: POSIX `clock_gettime(clock_id, tp)` requires `tp` to point
+        // to writable storage for one `struct timespec`, and keeps no pointer
+        // after it returns. An unsupported `clock_id` is reported as `EINVAL`,
+        // not undefined behavior.
+        // - `tp`: `&mut ts` is an exclusive borrow of a live, initialized
+        //   local, so it is non-null, aligned for `timespec` and writable for
+        //   `size_of::<timespec>()` bytes (type fact), and nothing else
+        //   aliases it during the call.
+        // - DEPENDENCY LEMMA: libc's declarations of `timespec`,
+        //   `CLOCK_THREAD_CPUTIME_ID` and the function match the platform ABI.
+        // After the call `ts` is still a valid `timespec` either way (it was
+        // initialized above); it is read only when `rc == 0`.
         let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
         (rc == 0).then(|| Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32))
     }
