@@ -86,6 +86,59 @@ writable!(
     SpikeRecord
 );
 
+/// What the private-feeds space writers accept (§3.4), and only they.
+///
+/// **A separate sealed trait, not [`WritableRecord`]**, so a private record
+/// can't be handed to a public writer: none of these implement that trait, and
+/// the space writers take nothing else.
+///
+/// ```compile_fail,E0277
+/// use feather_reader::vetted::{PrivateSubscription, WritableRecord};
+/// fn writes_publicly<T: WritableRecord>(_record: &T) {}
+///
+/// fn leak(sub: &PrivateSubscription) {
+///     writes_publicly(sub);
+/// }
+/// ```
+pub trait SpaceRecord: Serialize + sealed::Sealed {}
+
+impl sealed::Sealed for PrivateSubscription {}
+impl SpaceRecord for PrivateSubscription {}
+
+/// A [`Subscription`] for the reader's private-feeds space: the one
+/// subscription the space writers take.
+///
+/// Built only under a grant that covers subscriptions, with `siteUrl`
+/// scheme-checked as for a public one. Its URL is the secret, so it has no
+/// `Debug`.
+///
+/// ```compile_fail,E0423
+/// use feather_reader::lexicon::Subscription;
+/// use feather_reader::vetted::PrivateSubscription;
+///
+/// let sub = Subscription::new("https://example.com/feed.xml?token=x", "2026-01-01T00:00:00Z");
+/// let private = PrivateSubscription(sub);
+/// ```
+#[derive(Serialize, Clone)]
+#[serde(transparent)]
+pub struct PrivateSubscription(Subscription);
+
+impl PrivateSubscription {
+    /// `sub`, for the space `grant` lets this reader write subscriptions to.
+    pub fn new(grant: &crate::oauth::scope::SpaceGrant, sub: &Subscription) -> Result<Self> {
+        if !grant.covers(crate::lexicon::nsid::SUBSCRIPTION) {
+            bail!("the space grant doesn't cover subscriptions");
+        }
+        let mut out = sub.clone();
+        out.site_url = out.site_url.as_deref().and_then(crate::net::safe_link);
+        Ok(Self(out))
+    }
+
+    pub fn record(&self) -> &Subscription {
+        &self.0
+    }
+}
+
 /// Arbitrary JSON for `examples/oauth_spike.rs`, which round-trips a record
 /// through a scratch collection to prove the OAuth write path works.
 ///
@@ -375,6 +428,39 @@ impl std::ops::Deref for PublicReadState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **A private subscription needs a grant that covers subscriptions**,
+    /// and is vetted as a public one is.
+    #[test]
+    fn a_private_subscription_needs_a_grant_covering_subscriptions() {
+        use crate::oauth::scope::SpaceGrant;
+        let did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+        let folders_only = SpaceGrant::parse(
+            "atproto space:community.lexicon.rss.library?collection=community.lexicon.rss.folder",
+            did,
+        )
+        .expect("a grant");
+        let mut sub = Subscription::new(
+            "https://p.example/feed.xml?token=secret",
+            "2026-01-01T00:00:00Z",
+        );
+        sub.site_url = Some("javascript:alert(1)".into());
+        assert!(PrivateSubscription::new(&folders_only, &sub).is_err());
+
+        let full = SpaceGrant::parse(
+            &format!(
+                "{} {}",
+                crate::oauth::scope::BASE_SCOPE,
+                crate::oauth::scope::PRIVATE_FEEDS_SCOPE
+            ),
+            did,
+        )
+        .expect("a grant");
+        let private = PrivateSubscription::new(&full, &sub).expect("covered");
+        let rendered = serde_json::to_value(&private).unwrap();
+        assert_eq!(rendered["url"], "https://p.example/feed.xml?token=secret");
+        assert!(rendered.get("siteUrl").is_none(), "{rendered}");
+    }
 
     #[test]
     fn a_hostile_site_url_becomes_none_and_the_rest_survives() {

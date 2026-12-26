@@ -488,9 +488,30 @@ impl Repo<'_> {
 
     // ── the private-feeds space ──────────────────────────────────────────────
     //
-    // The record writers aren't here yet: they arrive with the vetted private
-    // records that use them (PR 5), so nothing can write an unvetted record
-    // into a space through `Repo`.
+    // The record writers take the vetted private records
+    // ([`crate::vetted::SpaceRecord`]) and nothing else, so nothing can write
+    // an unvetted record, or a public one, into a space through `Repo`.
+
+    dispatch! {
+        /// Subscribe privately: a new subscription record in the space.
+        space_add_subscription(
+            space: &oauth::space::SpaceRef,
+            collection: &str,
+            record: &crate::vetted::PrivateSubscription
+        ) -> oauth::space::SpaceWrite,
+        rust: space_create_record
+    }
+
+    dispatch! {
+        /// Rewrite a private subscription in place (no `swapRecord`, §3.3).
+        space_put_subscription(
+            space: &oauth::space::SpaceRef,
+            collection: &str,
+            rkey: &str,
+            record: &crate::vetted::PrivateSubscription
+        ) -> oauth::space::SpaceWrite,
+        rust: space_put_record
+    }
 
     dispatch! {
         /// Whether the PDS supports spaces, with or without a grant (§3.2).
