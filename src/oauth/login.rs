@@ -48,12 +48,29 @@ pub async fn start(
     subject: &str,
     now: i64,
 ) -> Result<StartedLogin> {
+    start_for(runtime, http, pool, subject, now, ScopeRequest::Base, None).await
+}
+
+/// [`start`] for one of the app's own flows: a chosen scope, and where the
+/// callback should send the browser back to (`app_return_to`, a local path
+/// that [`is_local_path`] accepts). The pending row binds both, so the callback
+/// can tell an opt-in from a sign-in.
+pub async fn start_for(
+    runtime: &OauthRuntime,
+    http: &reqwest::Client,
+    pool: &sqlx::SqlitePool,
+    subject: &str,
+    now: i64,
+    request: ScopeRequest,
+    app_return_to: Option<&str>,
+) -> Result<StartedLogin> {
     start_with(
         runtime,
         pool,
         subject,
         now,
-        ScopeRequest::Base,
+        request,
+        app_return_to,
         |subject| async move {
             super::resolve::resolve(&runtime.resolver, http, &subject, &runtime.plc_directory).await
         },
@@ -112,6 +129,7 @@ async fn start_with<R, RFut, D, DFut, P, PFut>(
     subject: &str,
     now: i64,
     request: ScopeRequest,
+    app_return_to: Option<&str>,
     resolve: R,
     discover: D,
     push: P,
@@ -128,6 +146,14 @@ where
     // list would only be refused by the authorization server, after a resolve
     // and a discovery that leave nothing to show for it.
     let mut scope = runtime.client.request_scope(request)?;
+    // The callback redirects here, so only a path on this site is stored. The
+    // row's AAD binds it against tampering; this keeps a caller from storing
+    // an off-site one in the first place.
+    if let Some(path) = app_return_to {
+        if !is_local_path(path) {
+            bail!("app_return_to must be a path on this site");
+        }
+    }
 
     let account = resolve(subject.to_string())
         .await
@@ -224,7 +250,7 @@ where
             redirect_uri: super::metadata::redirect_uri(&runtime.client),
             requested_scope: scope,
             request_uri: par.request_uri.clone(),
-            app_return_to: None,
+            app_return_to: app_return_to.map(str::to_owned),
             expires_at: pending_expiry(now, par.expires_in),
         },
     )
@@ -251,16 +277,46 @@ async fn holds_space_grant(runtime: &OauthRuntime, pool: &sqlx::SqlitePool, did:
     }
 }
 
+/// Whether `path` is a path on this site: printable ASCII only, starting with
+/// one `/`, with no backslash. So neither `//host` nor `/\host` (which browsers
+/// read as another origin) can pass, nor `/\t/host`, whose tab a browser
+/// strips to leave `//host`.
+pub fn is_local_path(path: &str) -> bool {
+    path.bytes().all(|b| b.is_ascii_graphic())
+        && path.starts_with('/')
+        && !path.starts_with("//")
+        && !path.contains('\\')
+}
+
 /// Who logged in.
 ///
-/// `Debug` carries a DID and an optional handle — both already public identity,
-/// and neither a credential. No token, key or code is reachable from here.
+/// `Debug` carries a DID, an optional handle, the return path and the granted
+/// scope — public identity and this app's own values, none a credential. The
+/// superseded session's tokens are reachable, but [`Superseded`]'s `Debug`
+/// prints none of them.
 #[derive(Debug)]
 pub struct CompletedLogin {
     pub did: String,
     /// Only present when it round-tripped: a handle that cannot be verified
     /// back to this DID is not displayed beside the account.
     pub handle: Option<String>,
+    /// Where the app's own flow asked to come back to; `None` for a sign-in.
+    pub app_return_to: Option<String>,
+    /// What this login was granted, as stored.
+    pub granted_scope: String,
+    /// The session this login replaced, as it was the moment before. The
+    /// upsert overwrote it, so this is the only copy of its tokens: an opt-in
+    /// revokes it (§3.2), a sign-in leaves it to expire as before.
+    pub superseded: Option<Superseded>,
+}
+
+/// The tokens a login replaced. `Debug` names whose they were and nothing else.
+pub struct Superseded(pub store::OAuthSession);
+
+impl std::fmt::Debug for Superseded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Superseded({})", self.0.sub)
+    }
 }
 
 /// Finish a login from the callback's query parameters.
@@ -470,7 +526,11 @@ where
         outcome.status,
     );
 
-    let did = accept_token_response(pool, &runtime.codec, &pending, &outcome, now).await?;
+    let Accepted {
+        did,
+        granted_scope,
+        superseded,
+    } = accept_token_response(pool, &runtime.codec, &pending, &outcome, now).await?;
 
     // The handle is resolved from the DID rather than remembered from the login
     // form: what the user typed is not evidence, and `resolve` returns `None`
@@ -484,7 +544,13 @@ where
         }
     };
 
-    Ok(CompletedLogin { did, handle })
+    Ok(CompletedLogin {
+        did,
+        handle,
+        app_return_to: pending.app_return_to.clone(),
+        granted_scope,
+        superseded,
+    })
 }
 
 /// When a pending login must be swept, capped at [`MAX_PENDING_SECS`].
@@ -553,16 +619,17 @@ fn token_exchange_params(
 /// loopback, so there is nowhere for a test to point it. Every guard below could
 /// be deleted with the whole suite green.
 ///
-/// Returns the authenticated DID. Behaviour is identical to the inline version
-/// it replaces, including that the body is parsed only after the status check —
-/// a failed exchange must not have its body examined or echoed.
+/// Returns the authenticated DID, what was granted, and the session the upsert
+/// replaced. Behaviour is identical to the inline version it replaces,
+/// including that the body is parsed only after the status check — a failed
+/// exchange must not have its body examined or echoed.
 async fn accept_token_response(
     pool: &sqlx::SqlitePool,
     codec: &super::crypto::Codec,
     pending: &store::PendingAuth,
     outcome: &request::PostOutcome,
     now: i64,
-) -> Result<String> {
+) -> Result<Accepted> {
     if !outcome.is_success() {
         bail!("the token exchange failed with status {}", outcome.status);
     }
@@ -578,6 +645,16 @@ async fn accept_token_response(
         );
     }
 
+    // **The row as it was, read the moment before the upsert replaces it.**
+    // After it, the old tokens and DPoP key are gone, so this is the only way
+    // to revoke the grant they belong to. Unreadable counts as none: there is
+    // then nothing this login could revoke anyway.
+    let superseded = store::get_session(pool, codec, &tokens.sub)
+        .await
+        .ok()
+        .flatten()
+        .map(Superseded);
+    let granted_scope = tokens.granted_scope.clone();
     store::put_session(
         pool,
         codec,
@@ -595,7 +672,20 @@ async fn accept_token_response(
     )
     .await?;
 
-    Ok(tokens.sub)
+    Ok(Accepted {
+        did: tokens.sub,
+        granted_scope,
+        superseded,
+    })
+}
+
+/// What [`accept_token_response`] stored, and what it replaced. `Debug` holds
+/// no token: [`Superseded`] prints only whose it was.
+#[derive(Debug)]
+struct Accepted {
+    did: String,
+    granted_scope: String,
+    superseded: Option<Superseded>,
 }
 
 /// Mint a client assertion when the negotiated method needs one.
@@ -740,7 +830,7 @@ mod tests {
         let codec = crate::oauth::crypto::Codec::new(Some(TEST_KEY)).unwrap();
         let pending = pending_auth("unused-hash");
 
-        let did = accept_token_response(
+        let accepted = accept_token_response(
             &pool,
             &codec,
             &pending,
@@ -750,7 +840,9 @@ mod tests {
         .await
         .expect("a token response for the pending DID must be accepted");
 
-        assert_eq!(did, PENDING_DID);
+        assert_eq!(accepted.did, PENDING_DID);
+        assert_eq!(accepted.granted_scope, "atproto");
+        assert!(accepted.superseded.is_none(), "there was no session before");
         let stored = crate::oauth::store::get_session(&pool, &codec, PENDING_DID)
             .await
             .unwrap()
@@ -1038,7 +1130,7 @@ mod tests {
         Result<StartedLogin>,
         std::sync::Arc<std::sync::Mutex<Vec<ParPost>>>,
     ) {
-        run_start_scoped(runtime, pool, now, server, par, ScopeRequest::Base).await
+        run_start_scoped(runtime, pool, now, server, par, ScopeRequest::Base, None).await
     }
 
     /// [`run_start_against`] for a chosen [`ScopeRequest`].
@@ -1049,6 +1141,7 @@ mod tests {
         server: discovery::AuthorizationServer,
         par: request::PostOutcome,
         scope: ScopeRequest,
+        return_to: Option<&str>,
     ) -> (
         Result<StartedLogin>,
         std::sync::Arc<std::sync::Mutex<Vec<ParPost>>>,
@@ -1061,6 +1154,7 @@ mod tests {
             "alice.example.com",
             now,
             scope,
+            return_to,
             |_subject| async move { Ok(started_account()) },
             move |_pds, _method, expected| async move {
                 // The mirror image of the callback's mix-up re-check: this side
@@ -1329,6 +1423,7 @@ mod tests {
             started_server(),
             par_ok(),
             ScopeRequest::PrivateFeeds,
+            None,
         )
         .await;
         started?;
@@ -1358,6 +1453,7 @@ mod tests {
             "alice.example.com",
             1_700_000_000,
             ScopeRequest::PrivateFeeds,
+            None,
             |_s| async move { panic!("resolved a subject for a request that can't be made") },
             |_p, _m, _e| async move { panic!("discovered a server for a request that can't be made") },
             |_req: ParPost| async move { panic!("pushed a request the metadata doesn't allow") },
@@ -1448,6 +1544,212 @@ mod tests {
         assert_eq!(base_sign_in_scope(false, Some(&granted)).await, BASE_SCOPE);
     }
 
+    #[test]
+    fn only_paths_on_this_site_are_local() {
+        for ok in ["/", "/manage", "/manage?after=private-feeds-on"] {
+            assert!(is_local_path(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "manage",
+            "//evil.example/",
+            "/\\evil.example",
+            "https://evil.example/",
+            "javascript:alert(1)",
+            "/\t/evil.example",
+            "/\n/evil.example",
+            "/ /evil.example",
+            "/\u{2028}x",
+        ] {
+            assert!(!is_local_path(bad), "{bad}");
+        }
+    }
+
+    /// **An account flow's return path is stored on the pending row**, so the
+    /// callback can tell it from a sign-in.
+    #[tokio::test]
+    async fn an_account_flow_stores_its_return_path() -> Result<()> {
+        let pool = empty_pool().await;
+        let runtime = runtime_with("https://app.example.com", true);
+        let now = 1_700_000_000;
+        let (started, pushed) = run_start_scoped(
+            &runtime,
+            &pool,
+            now,
+            started_server(),
+            par_ok(),
+            ScopeRequest::PrivateFeeds,
+            Some("/manage?after=private-feeds-on"),
+        )
+        .await;
+        started?;
+        let pending =
+            crate::oauth::store::take_pending(&pool, &runtime.codec, &pushed_state(&pushed), now)
+                .await?
+                .expect("a pending row");
+        assert_eq!(
+            pending.app_return_to.as_deref(),
+            Some("/manage?after=private-feeds-on")
+        );
+        Ok(())
+    }
+
+    /// An off-site return path is refused before anything leaves the process.
+    #[tokio::test]
+    async fn an_off_site_return_path_is_refused() {
+        let pool = empty_pool().await;
+        let runtime = runtime_at("https://app.example.com");
+        let r = start_with(
+            &runtime,
+            &pool,
+            "alice.example.com",
+            1_700_000_000,
+            ScopeRequest::Base,
+            Some("//evil.example/"),
+            |_s| async move { panic!("resolved a subject for a refused return path") },
+            |_p, _m, _e| async move { panic!("discovered for a refused return path") },
+            |_req: ParPost| async move { panic!("pushed for a refused return path") },
+        )
+        .await;
+        assert!(r.is_err());
+    }
+
+    /// **Dropping the permission asks for the base scope even while the grant
+    /// is held**, which a plain sign-in deliberately doesn't.
+    #[tokio::test]
+    async fn base_only_drops_a_held_space_grant() {
+        use crate::oauth::scope::BASE_SCOPE;
+        let pool = empty_pool().await;
+        let runtime = runtime_with("https://app.example.com", true);
+        let granted = format!(
+            "{BASE_SCOPE} space:community.lexicon.rss.library?authority={PENDING_DID}\
+             &collection=community.lexicon.rss.subscription&manage=create"
+        );
+        store_session_granted(&pool, &runtime, &granted).await;
+        let (started, pushed) = run_start_scoped(
+            &runtime,
+            &pool,
+            1_700_000_000,
+            started_server(),
+            par_ok(),
+            ScopeRequest::BaseOnly,
+            Some("/manage?after=private-feeds-dropped"),
+        )
+        .await;
+        started.unwrap();
+        let scope = {
+            let c = pushed.lock().unwrap();
+            param(&c[0].params, "scope").unwrap().to_string()
+        };
+        assert_eq!(scope, BASE_SCOPE);
+    }
+
+    /// A pending row with `app_return_to`, and the callback parameters of a
+    /// denial from `iss`.
+    async fn denied(
+        app_return_to: Option<&str>,
+        iss: &str,
+    ) -> (sqlx::SqlitePool, flow::CallbackParams, String) {
+        let cookie = flow::new_binding_token();
+        let pool = empty_pool().await;
+        let codec = crate::oauth::crypto::Codec::new(Some(TEST_KEY)).unwrap();
+        let mut pending = pending_auth(&flow::binding_hash(&cookie));
+        pending.app_return_to = app_return_to.map(str::to_owned);
+        crate::oauth::store::put_pending(&pool, &codec, &pending)
+            .await
+            .unwrap();
+        let params = flow::CallbackParams {
+            state: Some("state-value".into()),
+            iss: Some(iss.into()),
+            error: Some("access_denied".into()),
+            ..Default::default()
+        };
+        (pool, params, cookie)
+    }
+
+    /// **A denial from the right server carries the flow's return path**;
+    /// one from another server, or a non-denial failure, doesn't.
+    #[tokio::test]
+    async fn a_denial_carries_the_return_path_only_from_the_right_server() {
+        let codec = crate::oauth::crypto::Codec::new(Some(TEST_KEY)).unwrap();
+        let (pool, params, cookie) = denied(Some("/manage?after=x"), PENDING_ISSUER).await;
+        let err = flow::complete_callback(&pool, &codec, &params, Some(&cookie), 1_700_000_000)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            flow::AuthorizationDenied::of(&err),
+            Some(&flow::AuthorizationDenied {
+                app_return_to: Some("/manage?after=x".into())
+            })
+        );
+
+        let (pool, params, cookie) = denied(Some("/manage?after=x"), "https://other.example").await;
+        let err = flow::complete_callback(&pool, &codec, &params, Some(&cookie), 1_700_000_000)
+            .await
+            .unwrap_err();
+        assert_eq!(flow::AuthorizationDenied::of(&err), None, "wrong iss");
+
+        // The wrong browser: refused before the denial is even read.
+        let (pool, params, _) = denied(Some("/manage?after=x"), PENDING_ISSUER).await;
+        let err = flow::complete_callback(&pool, &codec, &params, Some("other"), 1_700_000_000)
+            .await
+            .unwrap_err();
+        assert_eq!(flow::AuthorizationDenied::of(&err), None, "wrong binding");
+    }
+
+    /// **The login hands back the session it replaced**, as it was, and its
+    /// `Debug` names the account without a token.
+    #[tokio::test]
+    async fn a_completed_login_carries_the_superseded_session() {
+        let cookie = flow::new_binding_token();
+        let pool = empty_pool().await;
+        let runtime = runtime_at("https://feather-reader.com");
+        let mut pending = pending_auth(&flow::binding_hash(&cookie));
+        pending.app_return_to = Some("/manage?after=private-feeds-on".into());
+        crate::oauth::store::put_pending(&pool, &runtime.codec, &pending)
+            .await
+            .unwrap();
+        crate::oauth::store::put_session(
+            &pool,
+            &runtime.codec,
+            &crate::oauth::store::OAuthSession {
+                sub: PENDING_DID.into(),
+                issuer: PENDING_ISSUER.into(),
+                aud: "https://pds.example.com".into(),
+                dpop_key_jwk: "{}".into(),
+                access_token: "at-old-SECRET".into(),
+                refresh_token: "rt-old-SECRET".into(),
+                token_type: "DPoP".into(),
+                granted_scope: "atproto".into(),
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let (out, _) = drive(
+            &pool,
+            &runtime,
+            &callback_params(),
+            Some(&cookie),
+            PENDING_ISSUER,
+            200,
+            token_body(PENDING_DID),
+        )
+        .await;
+        let done = out.expect("completes");
+        assert_eq!(
+            done.app_return_to.as_deref(),
+            Some("/manage?after=private-feeds-on")
+        );
+        assert_eq!(done.granted_scope, "atproto");
+        let old = done.superseded.as_ref().expect("the replaced session");
+        assert_eq!(old.0.refresh_token, "rt-old-SECRET");
+        let shown = format!("{done:?}");
+        assert!(!shown.contains("SECRET"), "{shown}");
+        assert!(shown.contains(PENDING_DID));
+    }
+
     /// **A failed PAR push stores nothing.**
     ///
     /// A pending row written before the server accepted would leave a sealed
@@ -1466,6 +1768,7 @@ mod tests {
             "alice.example.com",
             1_700_000_000,
             ScopeRequest::Base,
+            None,
             |_s| async move { Ok(started_account()) },
             |_p, _m, _e| async move { Ok(started_server()) },
             move |req: ParPost| {

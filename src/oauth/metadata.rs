@@ -143,7 +143,7 @@ impl ClientConfig {
     /// flag is off: the metadata doesn't list them, so the PDS would refuse.
     pub fn request_scope(&self, request: ScopeRequest) -> Result<String> {
         match request {
-            ScopeRequest::Base => Ok(self.scope.clone()),
+            ScopeRequest::Base | ScopeRequest::BaseOnly => Ok(self.scope.clone()),
             ScopeRequest::PrivateFeeds if self.private_feeds => Ok(self.metadata_scope()),
             ScopeRequest::PrivateFeeds => bail!(
                 "private feeds can't be requested while FEATHERREADER_PRIVATE_FEEDS is off: \

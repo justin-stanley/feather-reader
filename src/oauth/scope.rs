@@ -44,6 +44,11 @@ pub enum ScopeRequest {
     Base,
     /// The opt-in to private feeds: the base scope plus the space.
     PrivateFeeds,
+    /// **Drop the space grant.** The base scope, and unlike [`Self::Base`] it
+    /// never keeps a grant the account holds: the step after turning private
+    /// feeds off, which a plain sign-in can't do (it keeps the grant so that
+    /// signing in again doesn't revoke private feeds).
+    BaseOnly,
 }
 
 /// What a granted scope allows in the private-feeds space.

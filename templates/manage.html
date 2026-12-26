@@ -182,6 +182,67 @@
         </details>
       </section>
 
+      {% if private_feeds.state != "" %}
+      <!-- Private feeds (design/SPACES-INTEGRATION.md §3.2) -->
+      <section class="manage-section" aria-labelledby="private-h" id="private-feeds">
+        <h2 id="private-h">Private feeds</h2>
+        {% if private_feeds.state == "offer" %}
+        <p class="opml-note">
+          Feeds whose address carries a password or token can be kept in a
+          private space on your PDS instead of your public repo. Turning this
+          on asks your PDS for permission to use that space; nothing changes
+          for the feeds you already follow.
+        </p>
+        <form method="post" action="/private-feeds/enable">
+          <button class="btn" type="submit">Turn on private feeds</button>
+        </form>
+        {% else if private_feeds.state == "on" %}
+        <p class="opml-note">
+          Private feeds are on. You have {{ private_feeds.count }} private
+          {% if private_feeds.count == 1 %}feed{% else %}feeds{% endif %}.
+        </p>
+        <details class="opml-paste">
+          <summary class="btn-quiet">Turn off private feeds…</summary>
+          <form method="post" action="/private-feeds/disable" class="opml-paste-form">
+            <label>
+              <input type="checkbox" name="confirm" value="yes" />
+              Delete my {{ private_feeds.count }} private
+              {% if private_feeds.count == 1 %}feed{% else %}feeds{% endif %}
+              and their read state from my PDS and from FeatherReader.
+            </label>
+            <button class="btn btn-danger" type="submit">Turn off and delete</button>
+          </form>
+        </details>
+        {% else if private_feeds.state == "lingering" %}
+        <p class="opml-note">
+          FeatherReader holds the permission to use your private space, but
+          the space isn't there. You can finish turning private feeds on, or
+          remove the permission, which signs you in again with the usual
+          permissions only.
+        </p>
+        <form method="post" action="/private-feeds/create">
+          <button class="btn" type="submit">Finish turning on private feeds</button>
+        </form>
+        <form method="post" action="/private-feeds/drop">
+          <button class="btn btn-quiet" type="submit">Remove the permission</button>
+        </form>
+        {% if private_feeds.count > 0 %}
+        <details class="opml-paste">
+          <summary class="btn-quiet">Remove {{ private_feeds.count }} private
+            {% if private_feeds.count == 1 %}feed{% else %}feeds{% endif %} left behind…</summary>
+          <form method="post" action="/private-feeds/disable" class="opml-paste-form">
+            <label>
+              <input type="checkbox" name="confirm" value="yes" />
+              Delete them and their read state from FeatherReader.
+            </label>
+            <button class="btn btn-danger" type="submit">Delete</button>
+          </form>
+        </details>
+        {% endif %}
+        {% endif %}
+      </section>
+      {% endif %}
+
       <!-- Delete my data -->
       <section class="manage-section danger" aria-labelledby="delete-h">
         <h2 id="delete-h">Delete my data</h2>
