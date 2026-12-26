@@ -15,7 +15,9 @@ use anyhow::{bail, Context as _, Result};
 use serde_json::{json, Value};
 
 use super::{DpopBody, Repo, MAX_LIST_PAGES, MAX_LIST_RECORDS};
-use crate::atproto::{ByteBudget, ListingTooLarge, MalformedRecords, UnreadableListing};
+use crate::atproto::{
+    AtProtoError, ByteBudget, ListingTooLarge, MalformedRecords, UnreadableListing,
+};
 use crate::oauth::scope::SPACE_TYPE;
 use crate::oauth::space::{
     is_record_not_found, rejection, SpaceCreated, SpaceRecord, SpaceRecordRef, SpaceRef,
@@ -239,7 +241,10 @@ impl Repo<'_> {
                 params.push(("cursor", c));
             }
             let url = self.space_query_url(nsid, &params)?;
-            let outcome = self.send_raw(&url, DpopBody::Query, nsid).await?;
+            let outcome = self
+                .send_raw(&url, DpopBody::Query, nsid)
+                .await
+                .map_err(|err| without_server_text(err, nsid))?;
             if outcome.body.is_empty() {
                 return Err(UnreadableListing::NoRecords.into());
             }
@@ -258,7 +263,8 @@ impl Repo<'_> {
             )?;
             let page: Value = serde_json::from_slice(&outcome.body)
                 .with_context(|| format!("parsing {nsid} response"))?;
-            crate::atproto::reject_error_envelope(&page)?;
+            crate::atproto::reject_error_envelope(&page)
+                .map_err(|err| without_server_text(err, nsid))?;
             let records = page
                 .get("records")
                 .and_then(Value::as_array)
@@ -333,8 +339,12 @@ impl Repo<'_> {
 
     async fn space_get(&self, nsid: &str, params: &[(&str, &str)]) -> Result<Value> {
         let url = self.space_query_url(nsid, params)?;
-        let value = self.send(&url, DpopBody::Query, nsid).await?;
-        crate::atproto::reject_error_envelope(&value)?;
+        let value = self
+            .send(&url, DpopBody::Query, nsid)
+            .await
+            .map_err(|err| without_server_text(err, nsid))?;
+        crate::atproto::reject_error_envelope(&value)
+            .map_err(|err| without_server_text(err, nsid))?;
         Ok(value)
     }
 
@@ -345,8 +355,10 @@ impl Repo<'_> {
                 DpopBody::Json(serde_json::to_vec(body)?),
                 nsid,
             )
-            .await?;
-        crate::atproto::reject_error_envelope(&value)?;
+            .await
+            .map_err(|err| without_server_text(err, nsid))?;
+        crate::atproto::reject_error_envelope(&value)
+            .map_err(|err| without_server_text(err, nsid))?;
         Ok(value)
     }
 
@@ -378,6 +390,45 @@ impl Repo<'_> {
             .with_context(|| format!("{nsid} returned no cid"))?
             .to_string();
         Ok(SpaceWrite { uri, cid })
+    }
+}
+
+/// **A server's refusal, without the server's words.** Everything in a space
+/// is private, and a refusal's message can quote the record it refused, URL
+/// and token included. Callers log these errors, so the message is dropped
+/// here, once, rather than at each log line. What callers act on is kept: the
+/// status and the error's name, the latter only if it is a name (a server can
+/// put a sentence there too). An error that isn't a refusal passes unchanged.
+fn without_server_text(err: anyhow::Error, nsid: &str) -> anyhow::Error {
+    let name = |error: &str| {
+        let is_name = !error.is_empty()
+            && error.len() <= 64
+            && error.bytes().all(|b| b.is_ascii_alphanumeric());
+        if is_name { error } else { "Unknown" }.to_string()
+    };
+    if let Some((status, error)) = rejection(&err) {
+        let error = name(error);
+        let text = format!("{nsid} failed: status {status} ({error})");
+        return anyhow::Error::new(AtProtoError::Xrpc {
+            // It was a status when `rejection` read it.
+            status: reqwest::StatusCode::from_u16(status)
+                .unwrap_or(reqwest::StatusCode::BAD_GATEWAY),
+            error,
+            message: None,
+        })
+        .context(text);
+    }
+    let envelope = err.chain().find_map(|cause| match cause.downcast_ref() {
+        Some(UnreadableListing::ErrorEnvelope { error, .. }) => Some(name(error)),
+        _ => None,
+    });
+    match envelope {
+        Some(error) => UnreadableListing::ErrorEnvelope {
+            error,
+            message: None,
+        }
+        .into(),
+        None => err,
     }
 }
 
@@ -451,6 +502,8 @@ mod tests {
         /// Leave `space` out of createSpace's answer and `uri` out of
         /// getRecord's: shapes a PDS may use that the spike didn't see.
         bare_answers: bool,
+        /// Answer every record write with this status and body.
+        refuse_writes: Option<(u16, Value)>,
         seen: Vec<Seen>,
     }
 
@@ -503,6 +556,9 @@ mod tests {
                     (200, Value::Null)
                 }
                 "com.atproto.space.createRecord" | "com.atproto.space.putRecord" => {
+                    if let Some(refusal) = &self.refuse_writes {
+                        return refusal.clone();
+                    }
                     let rkey = match body.get("rkey") {
                         Some(k) => text(k),
                         None => {
@@ -658,6 +714,47 @@ mod tests {
             url.to_string(),
             "2026-12-12T19:07:46Z",
         ))
+    }
+
+    /// **A refused write's error never quotes the record.** The server chooses
+    /// the message, and one that names the value it refused would put a private
+    /// feed's URL in every log line that prints the error. The status and the
+    /// error's name stay: they are what callers act on.
+    #[tokio::test]
+    async fn a_refused_write_does_not_carry_the_servers_text() {
+        let secret = "https://private.example/feed?token=s3cr3t-value";
+        let quoting = format!("Invalid record: url {secret:?} was refused");
+        for (status, name, kept) in [
+            (400, "InvalidRequest", "InvalidRequest"),
+            // The message can arrive under `error` instead.
+            (400, quoting.as_str(), "Unknown"),
+            // A 2xx carrying an error envelope.
+            (200, "InvalidRequest", "InvalidRequest"),
+        ] {
+            let h = Harness::new(Fake {
+                refuse_writes: Some((status, json!({ "error": name, "message": quoting }))),
+                ..Fake::default()
+            })
+            .await;
+            let repo = h.repo();
+            let created = repo
+                .space_create_record(&space(), SUB, &subscription(secret))
+                .await
+                .expect_err("create");
+            let put = repo
+                .space_put_record(&space(), SUB, "3kabc", &subscription(secret))
+                .await
+                .expect_err("put");
+            for err in [created, put] {
+                for text in [format!("{err}"), format!("{err:#}"), format!("{err:?}")] {
+                    assert!(!text.contains("s3cr3t"), "{status} {name}: {text}");
+                }
+                assert!(format!("{err:#}").contains(kept), "{err:#}");
+                if status != 200 {
+                    assert_eq!(rejection(&err), Some((status, kept)));
+                }
+            }
+        }
     }
 
     /// **Every call, against the shapes round b captured.** The bodies and
