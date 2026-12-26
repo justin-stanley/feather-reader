@@ -731,7 +731,14 @@ async fn poll_due_once(
     let now = now_rfc3339();
     // RSS only: publications have their own loop (`run_publication_poller`),
     // so a slow publication read can never hold this tick.
-    let due = store::due_feeds_of_kind(&state.db, &now, feed::FeedKind::Rss, batch).await?;
+    let due = store::due_feeds_of_kind(
+        &state.db,
+        &now,
+        feed::FeedKind::Rss,
+        batch,
+        state.config.private_feeds,
+    )
+    .await?;
     if due.is_empty() {
         debug!("poll scheduler: no feeds due");
         return Ok(());
@@ -919,6 +926,8 @@ where
             // Past every row already read, so rows that stay due after
             // their read cannot fill the window (found in review).
             i64::try_from(read.len() + 1_000).unwrap_or(i64::MAX),
+            // A private row is always RSS, so none is ever a publication.
+            false,
         )
         .await?
         .into_iter()

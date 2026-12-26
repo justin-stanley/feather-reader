@@ -75,6 +75,47 @@ pub struct Feed {
     /// exponential poll backoff (reset to 0 on any success or 304).
     #[sqlx(default)]
     pub consecutive_errors: i64,
+    /// Whether the row holds a private URL: then `url` is the stand-in, and the
+    /// URL itself is `url_enc` (see [`crate::private_feed`]).
+    #[sqlx(default)]
+    pub private: bool,
+    #[sqlx(default)]
+    pub url_enc: Option<String>,
+    #[sqlx(default)]
+    pub url_key: Option<String>,
+}
+
+impl Feed {
+    /// **The URL to fetch.** `url` for a public row; the opened `url_enc` for
+    /// a private one, checked against its key and its stand-in.
+    ///
+    /// The poller fetches from this and nothing else, so a stand-in is never
+    /// fetched: a private row without keys, or whose fields disagree, is an
+    /// error, as is a public row whose `url` is a stand-in.
+    pub fn fetch_url(
+        &self,
+        keys: Option<&crate::private_feed::PrivateUrlKeys>,
+    ) -> Result<std::borrow::Cow<'_, str>> {
+        if !self.private {
+            anyhow::ensure!(
+                !crate::private_feed::is_stand_in(&self.url),
+                "feed {} is public but its url is a stand-in",
+                self.id
+            );
+            return Ok(std::borrow::Cow::Borrowed(&self.url));
+        }
+        let keys = keys
+            .with_context(|| format!("feed {} is private and this instance has no key", self.id))?;
+        let (Some(url_key), Some(url_enc)) = (&self.url_key, &self.url_enc) else {
+            anyhow::bail!("feed {} is private but holds no sealed url", self.id);
+        };
+        anyhow::ensure!(
+            self.url == crate::private_feed::stand_in(url_key),
+            "feed {} is private but its url isn't its stand-in",
+            self.id
+        );
+        Ok(std::borrow::Cow::Owned(keys.open(url_key, url_enc)?))
+    }
 }
 
 /// A cached article/item belonging to a [`Feed`]. Shared cache (not per-DID).
@@ -765,6 +806,7 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<()> {
 /// already exists, so a column added to a shipped table must be back-filled here
 /// (SQLite has no `ADD COLUMN IF NOT EXISTS`, so we probe `table_info` first).
 async fn apply_migrations(pool: &SqlitePool) -> Result<()> {
+    migrate_private_feeds(pool).await?;
     // feeds.consecutive_errors — drives the exponential poll backoff. Older DBs
     // predate the column; add it (defaulting to 0) if it is missing.
     ensure_column(
@@ -1179,6 +1221,56 @@ async fn apply_migrations(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
+/// The private-feed columns (`design/SPACES-INTEGRATION.md` §3.5).
+///
+/// - `sub_ref.private`: whether THIS user's subscription is private. Per user,
+///   because a flag on the shared `feeds` row would let one user's choice
+///   decide where another user's read state goes.
+/// - `feeds.private`, `url_enc`, `url_key`: a private row's sealed URL and
+///   its HMAC; its `url` is the stand-in (see [`crate::private_feed`]).
+///
+/// All default to "public", so every existing row reads exactly as before.
+/// The index names a new column, so it lives here and not in `SCHEMA` (the
+/// 0.3.9 lesson).
+async fn migrate_private_feeds(pool: &SqlitePool) -> Result<()> {
+    ensure_column(
+        pool,
+        "PRAGMA table_info(sub_ref)",
+        "private",
+        "ALTER TABLE sub_ref ADD COLUMN private INTEGER NOT NULL DEFAULT 0",
+    )
+    .await?;
+    ensure_column(
+        pool,
+        "PRAGMA table_info(feeds)",
+        "private",
+        "ALTER TABLE feeds ADD COLUMN private INTEGER NOT NULL DEFAULT 0",
+    )
+    .await?;
+    ensure_column(
+        pool,
+        "PRAGMA table_info(feeds)",
+        "url_enc",
+        "ALTER TABLE feeds ADD COLUMN url_enc TEXT",
+    )
+    .await?;
+    ensure_column(
+        pool,
+        "PRAGMA table_info(feeds)",
+        "url_key",
+        "ALTER TABLE feeds ADD COLUMN url_key TEXT",
+    )
+    .await?;
+    sqlx::query(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_feeds_url_key ON feeds (url_key) \
+         WHERE url_key IS NOT NULL",
+    )
+    .execute(pool)
+    .await
+    .context("creating idx_feeds_url_key")?;
+    Ok(())
+}
+
 /// Add a column via `alter_sql` iff `info_sql` (a `PRAGMA table_info(<table>)`)
 /// does not already report `column`. All three SQL args are hard-coded internal
 /// literals (never user input), so they are safe `&'static str`s — the table name
@@ -1325,6 +1417,8 @@ pub async fn due_feeds(pool: &SqlitePool, as_of: &str, limit: i64) -> Result<Vec
           -- Only POLLABLE kinds are due; an `unsupported` row is skipped, not
           -- failed. The why lives on `feed::FeedKind::POLLABLE`.
           AND kind IN ({POLLABLE_KINDS_SQL})
+          -- Never a private row: only `due_feeds_of_kind` takes the flag.
+          AND private = 0
         ORDER BY next_poll IS NOT NULL, next_poll ASC
         LIMIT ?2
         "#
@@ -1365,7 +1459,9 @@ pub async fn failing_feeds(pool: &SqlitePool, limit: i64) -> Result<Vec<FailingF
     // the top of the operator's page for good.
     let sql = format!(
         r#"
-        SELECT url, consecutive_errors, last_error_kind, last_error
+        SELECT CASE WHEN private = 0 THEN url ELSE 'private feed #' || id END,
+               consecutive_errors, last_error_kind,
+               CASE WHEN private = 0 THEN last_error ELSE ?2 END
         FROM feeds
         WHERE consecutive_errors > 0 AND kind IN ({POLLABLE_KINDS_SQL})
         ORDER BY consecutive_errors DESC, url ASC
@@ -1375,6 +1471,9 @@ pub async fn failing_feeds(pool: &SqlitePool, limit: i64) -> Result<Vec<FailingF
     let rows: Vec<(String, i64, Option<String>, Option<String>)> =
         sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(limit)
+            // A private row is named by id, with the fixed detail, whatever
+            // its columns hold (§3.7).
+            .bind(PRIVATE_ERROR_DETAIL)
             .fetch_all(pool)
             .await
             .context("listing failing feeds")?;
@@ -1392,6 +1491,9 @@ pub async fn failing_feeds(pool: &SqlitePool, limit: i64) -> Result<Vec<FailingF
 /// Cap on the stored `last_error` detail. Remote text on an unattended path.
 const MAX_ERROR_DETAIL_CHARS: usize = 300;
 
+/// The only `last_error` a private row ever stores (§3.5).
+pub const PRIVATE_ERROR_DETAIL: &str = "fetch failed";
+
 /// Record a poll FAILURE for a feed: bump its `consecutive_errors` by one and
 /// return the NEW count. The count drives the exponential poll backoff, so a
 /// persistently-failing feed spaces its retries out toward the ceiling instead of
@@ -1403,9 +1505,14 @@ pub async fn bump_feed_errors(
     kind: crate::feed::FailureKind,
     detail: &str,
 ) -> Result<i64> {
+    // **A private row keeps only the kind.** The detail is an error chain, and
+    // a fetch error's chain carries the request URL: for a private row, the
+    // secret. Decided here, at the one writer, from the row itself, so no
+    // caller can forget it.
     let row = sqlx::query(
         "UPDATE feeds SET consecutive_errors = consecutive_errors + 1, \
-         last_error_kind = ?2, last_error = ?3 \
+         last_error_kind = ?2, \
+         last_error = CASE WHEN private = 0 THEN ?3 ELSE ?4 END \
          WHERE url = ?1 RETURNING consecutive_errors",
     )
     .bind(url)
@@ -1419,6 +1526,7 @@ pub async fn bump_feed_errors(
             .take(MAX_ERROR_DETAIL_CHARS)
             .collect::<String>(),
     )
+    .bind(PRIVATE_ERROR_DETAIL)
     .fetch_optional(pool)
     .await
     .with_context(|| format!("bump_feed_errors failed for {url}"))?;
@@ -1455,19 +1563,26 @@ pub async fn set_next_poll(pool: &SqlitePool, url: &str, delay: std::time::Durat
 
 /// [`due_feeds`] for one kind only. The RSS poller and the publication poller
 /// each select their own, so neither can be held by the other's reads.
+///
+/// **`private_feeds` is the kill switch** (`FEATHERREADER_PRIVATE_FEEDS`):
+/// off, no private row is due, so nothing fetches a private URL however the
+/// rows got there.
 pub async fn due_feeds_of_kind(
     pool: &SqlitePool,
     as_of: &str,
     kind: crate::feed::FeedKind,
     limit: i64,
+    private_feeds: bool,
 ) -> Result<Vec<Feed>> {
     sqlx::query_as::<_, Feed>(
         "SELECT * FROM feeds WHERE (next_poll IS NULL OR next_poll <= ?1) AND kind = ?2 \
+         AND (private = 0 OR ?4) \
          ORDER BY next_poll IS NOT NULL, next_poll ASC LIMIT ?3",
     )
     .bind(as_of)
     .bind(kind.as_str())
     .bind(limit)
+    .bind(private_feeds)
     .fetch_all(pool)
     .await
     .context("due_feeds_of_kind failed")
@@ -11764,6 +11879,68 @@ mod tests {
             false,
         )
         .await
+    }
+
+    /// **0.5.2 is what production runs**, and what the private-feed columns
+    /// are added to. Dumped from the tagged binary.
+    #[tokio::test]
+    async fn a_v0_5_2_database_upgrades_to_the_current_schema() -> Result<()> {
+        assert_upgrades_from(
+            "v0.5.2",
+            include_str!("../tests/fixtures/schema-v0.5.2.sql"),
+            false,
+        )
+        .await
+    }
+
+    /// The private-feed columns arrive on a 0.5.2 database with every existing
+    /// row public: nothing that worked before reads differently after.
+    #[tokio::test]
+    async fn a_v0_5_2_database_gains_the_private_columns_all_public() -> Result<()> {
+        let pool = upgrade_test_pool().await?;
+        sqlx::raw_sql(include_str!("../tests/fixtures/schema-v0.5.2.sql"))
+            .execute(&pool)
+            .await?;
+        sqlx::query("INSERT INTO feeds (url, kind) VALUES ('https://example.com/feed.xml', 'rss')")
+            .execute(&pool)
+            .await?;
+        sqlx::query("INSERT INTO sub_ref (did, feed_id) VALUES ('did:plc:u', 1)")
+            .execute(&pool)
+            .await?;
+
+        init_schema(&pool).await?;
+
+        let feed: (i64, Option<String>, Option<String>) =
+            sqlx::query_as("SELECT private, url_enc, url_key FROM feeds WHERE id = 1")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(feed, (0, None, None));
+        let sub: i64 = sqlx::query_scalar("SELECT private FROM sub_ref WHERE feed_id = 1")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(sub, 0);
+        let row = get_feed_by_url(&pool, "https://example.com/feed.xml")
+            .await?
+            .expect("the row");
+        assert!(!row.private);
+        assert_eq!(row.fetch_url(None)?, "https://example.com/feed.xml");
+
+        // The url_key index allows many public rows (NULL keys) and refuses a
+        // second row with the same key.
+        sqlx::query("INSERT INTO feeds (url) VALUES ('https://example.com/b.xml')")
+            .execute(&pool)
+            .await?;
+        sqlx::query("INSERT INTO feeds (url, private, url_key) VALUES ('private:a', 1, 'k')")
+            .execute(&pool)
+            .await?;
+        assert!(
+            sqlx::query("INSERT INTO feeds (url, private, url_key) VALUES ('private:b', 1, 'k')")
+                .execute(&pool)
+                .await
+                .is_err(),
+            "two rows with one url_key"
+        );
+        Ok(())
     }
 
     /// 0.5.0 is what 0.5.1 upgrades from (#336): it has `watermark_basis` and
