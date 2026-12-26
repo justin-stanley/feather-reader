@@ -27,7 +27,8 @@ the log** (#378): turning a paid feed away had logged its token. Three more
 advisories in `serde_json` are cleared (#379), and the production image builds
 on Rust 1.100. No schema change: **rolling back to 0.5.2 is seamless.**
 Shipped to staging first (#294) as `v0.5.3-rc.1`, then `v0.5.3-rc.2` with the
-log fix and the dependency updates.
+log fix and the dependency updates, then `v0.5.3-rc.3` with a second `ammonia`
+advisory (#398), a stricter log guard (#385) and more dependency updates.
 
 ### Upgrade notes
 
@@ -74,7 +75,15 @@ log fix and the dependency updates.
   without its scheme was logged in full. The sites that have just matched
   `Private` log the marker directly. Each site's test captures that
   request's log output and asserts the refusal was logged, the token is
-  absent and the marker is present; all failed before the fix. Found in
+  absent and the marker is present; all failed before the fix.
+
+  **Anything but printable ASCII is redacted too, since rc.3** (#385).
+  `LoggedUrl` prints the raw string, but `url::Url` strips tabs and newlines
+  before parsing, so `https://e.example/feed\nWARN …` classified public and
+  could forge a log line; bidi overrides and U+2028/2029 survive the parse and
+  reorder or split one. A non-ASCII public URL now loses its log line's URL,
+  and nothing else. Three seeded tests sample 50,000 inputs, and removing the
+  guard or a key from the classifier fails them. Found in
   planning private feeds (`design/SPACES-INTEGRATION.md` on the spaces
   branch). Other log lines that print feed URLs are left to that work, which
   brings private URLs into the cache.
@@ -158,6 +167,12 @@ log fix and the dependency updates.
   `ecdsa` 0.17.0 → 0.17.1. `cargo audit -D warnings` fails on a yanked
   version, which had turned every PR's audit jobs red.
 
+- **`ammonia` 4.2.6 → 4.2.7 (RUSTSEC-2026-0716; #398), for rc.3.** A
+  `javascript:` URL gets through when a sanitizer allows the `math` and `set`
+  tags and `href` on `set`. FeatherReader calls `ammonia::clean`, whose
+  defaults allow neither tag, so it was not exposed; the update keeps
+  `cargo audit -D warnings` green.
+
 ### Dependencies
 
 - Production image (#358, #359): `debian:bookworm-slim` and `rust:1.99-bookworm`
@@ -176,6 +191,19 @@ log fix and the dependency updates.
 - Actions (#372): `github/codeql-action` 4.39.3 → 4.39.5,
   `taiki-e/install-action` 2.90.6 → 2.90.11, `anchore/sbom-action` 0.24.3 →
   0.24.4.
+- **Crates, for rc.3 (#400):** `tokio` 1.54.1 → 1.55.0 (with `mio` 1.2.1 →
+  1.2.6), `tracing` 0.1.45, `tracing-subscriber` 0.3.24, `siphasher` 1.0.5,
+  `libc` 0.2.192.
+- Actions, for rc.3 (#393): `github/codeql-action` and `taiki-e/install-action`
+  re-pinned.
+
+### Docs
+
+- **The release-candidate procedure is written down** (#294, #401), in the
+  README's Releasing section.
+- `docs/lexicon.md` said a rename drops another client's fields from a
+  subscription. It hasn't since #272; only readState still loses them (#401).
+- The three `unsafe` blocks' SAFETY comments now argue their contracts (#395).
 
 ## 0.5.2 — 2026-10-31
 
