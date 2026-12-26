@@ -2867,12 +2867,12 @@ mod tests {
         let key = rng.pick(EXPECTED_SECRET_KEYS);
         let key = any_case(rng, key);
         let len = 8 + rng.below(8);
-        let secret = format!("{key}={}", rng.string(BASE64URL, len));
+        let credential = format!("{key}={}", rng.string(BASE64URL, len));
         let (host, path) = (rng.pick(&hosts), rng.pick(&paths));
         let query = match rng.below(3) {
-            0 => format!("channel_id=UC{}&{secret}", rng.string(BASE64URL, 22)),
-            1 => format!("{secret}&channel_id=UC{}", rng.string(BASE64URL, 22)),
-            _ => secret,
+            0 => format!("channel_id=UC{}&{credential}", rng.string(BASE64URL, 22)),
+            1 => format!("{credential}&channel_id=UC{}", rng.string(BASE64URL, 22)),
+            _ => credential,
         };
         format!("https://{host}{path}?{query}")
     }
