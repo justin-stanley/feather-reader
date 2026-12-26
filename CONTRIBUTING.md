@@ -60,3 +60,9 @@ git config core.hooksPath .githooks
 - Explain the *why*, not just the *what*, in the description.
 - By contributing, you agree your contribution is licensed under the project's
   [AGPL-3.0-only](LICENSE) license.
+
+## Releases
+
+Maintainers only. A release soaks on staging as `vX.Y.Z-rc.N` before the final
+tag goes on the same commit; the steps are in the README's
+[Releasing](README.md#releasing) section.

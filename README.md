@@ -361,6 +361,21 @@ after it (rollback). 0.3.9 passed every other check and crash-looped
 production on its first boot; this is the gate that would have stopped it.
 Deployment is deliberately manual, and by digest.
 
+Every release is a **candidate first** (#294), because a gate can't cover a
+real sign-in, days of polling, or read state written to a real PDS:
+
+1. On the release commit, `version` in `Cargo.toml` is the final `X.Y.Z`, never
+   the candidate's, and the CHANGELOG has its section.
+2. Tag that commit `vX.Y.Z-rc.1` and push the tag. The image is built, gated
+   and pushed as for a final tag, but `:latest` doesn't move, and there is no
+   crate and no GitHub release: the workflows refuse both for a tag with a `-`.
+3. Let it soak on staging for at least 24 hours, and exercise sign-in, star,
+   read-state flush and sign-out there. A fix means a new commit and `-rc.2`,
+   and the soak starts again.
+4. Tag **the same commit** `vX.Y.Z`, so production runs the code that soaked.
+   The final tag builds its own image, so deploy the digest that run prints,
+   not the candidate's.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="design/architecture/release-dark.png">
