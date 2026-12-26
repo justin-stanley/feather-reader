@@ -21,6 +21,7 @@ pub mod revoke;
 pub mod runtime;
 pub mod scope;
 pub mod session;
+pub mod space;
 pub mod store;
 pub mod token;
 pub mod xrpc;

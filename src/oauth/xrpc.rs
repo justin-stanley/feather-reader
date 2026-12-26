@@ -26,6 +26,8 @@ use super::keys::SigningKey;
 use super::request::{self, DpopBody, DpopRequest, Retry};
 use super::store::OAuthSession;
 
+mod space;
+
 /// Cap on how many pages `list_all_records` will walk.
 ///
 /// The same bound the existing client uses: a repo is user-controlled, and an
